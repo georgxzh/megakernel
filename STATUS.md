@@ -1,6 +1,6 @@
 # STATUS
 
-**Current phase:** Phase 5 (host Python package) complete. GPU code: written, **never compiled or run**. Next: Phase 6 (quantization).
+**Current phase:** Phase 6 (quantization) complete. GPU code: written, **never compiled or run**. Next: Phase 7 (sampling API, chat templates, 8k+ context, CLI, OpenAI server).
 
 ## What exists
 - `docs/DESIGN.md`: architecture (mermaid), NVIDIA→AMD terminology, persistent kernel and
@@ -48,9 +48,21 @@
   - Kernel change: `MkParams.parity` (was `_pad1`), flipped by the host on every launch
     across both programs; the simulator gained `run_session` for multi-program sessions.
 - README rewritten as a technical overview.
+- Phase 6, quantization:
+  - `megakernel/quant/formats.py`: int8 / int4 formats (groups of 32, fp16 scales,
+    GGUF Q8_0 / Q4_0 compatible), llama.cpp reference quantizers, GGUF block repacking,
+    `QuantConfig` (format per matrix).
+  - `megakernel/quant/gguf.py`: GGUF v2/v3 reader (mmap) and writer; `GgufSource` exposes a
+    GGUF model with HF names and conventions (llama q/k un-permutation, `rope_freqs`).
+  - HIP (**UNTESTED**): `hip/include/mk_quant.h` (magic-number dequantization, chunk dots),
+    quantized tiles in `mk_stream.h` (byte-based tiles, scales staged with the data),
+    `mk_matvec_quant_piece` in `mk_matvec.h`, build info reports the quantized geometry.
+  - Scheduler: `k_align` (quantized K ranges on 32-element groups; O-chunk fallback).
+  - Packing, emulator, engine (`EngineConfig.quant`, `open_engine("x.gguf")`), references
+    (`PyReference(quant=...)`, `torch_ref.quant_dequant`, untested).
 
 ## Tested (pure Python, run locally with `python -m unittest discover -s tests/unit -t .`)
-All 115 unit tests pass on Python 3.14.6 (~20 s). `MK_SLOW_TESTS=1` additionally runs every
+All 142 unit tests pass on Python 3.14.6 (~35 s). `MK_SLOW_TESTS=1` additionally runs every
 real model through the simulator (passes).
 - `test_perf_model.py` (14): arithmetic of the performance model, not its assumptions.
 - `test_isa.py` (9): encode/decode round trips, header layout, rejection of bad values/words.
@@ -87,6 +99,22 @@ real model through the simulator (passes).
   lookahead; context limit; error records (bad weight format, timeout naming the counter);
   fault injections that must be caught (identity RoPE permutation, constant parity,
   counters not reset).
+- `test_quant.py` (27): reference quantizers checked by hand, error bounds, GGUF block round
+  trips, bits/weight equal the performance model, tile geometry fits a page; **the kernel's
+  dequantization arithmetic through its bit-level mirror** (the magic-number construction is
+  exact for all 256 byte values, one-hot activations read back every element in GGUF order,
+  random chunk dots vs exact), quantized tile pages + compute reproduce the dequantized
+  matvec (ragged K, offset K ranges), quantized tile streams cover every (row, group) once;
+  `k_align` schedules for all 7 models, O-chunk fallback; packing (sizes, descriptors, fused
+  QKV rows, tied-head copy, unquantizable shapes); GGUF metadata/tensor round trip, malformed
+  files, K-quant refusal, llama permutation, F16 GGUF == safetensors bytes for 4 models;
+  **engine on the emulator** with int8 / int4 / mixed formats for 3 families at 1 and 4
+  workers within 5e-3 of a quantization-aware reference, GGUF Q8_0/Q4_0 files end to end,
+  GGUF logits bit-identical to the same weights quantized from safetensors, `open_engine` on
+  a `.gguf`, mixed source formats; fault injections (swapped nibbles, missing scales).
+- Test findings fixed in Phase 6: `gate`/`up` with different formats reached the kernel (it
+  raised `BAD_FORMAT` correctly; the config is now rejected up front); the safetensors
+  reader leaked a file handle when it rejected a file.
 - Test findings fixed in Phase 5: a parity derived from each program's epoch is wrong with
   two programs (found by the simulator before any engine code existed; now a separate
   `MkParams.parity`). The emulator's strict counter check flags stale counters.
@@ -104,8 +132,12 @@ that protocol (fences, cache bits, atomics) is not.
   code except this file. The emulator is a *functional* model: it runs instructions in
   `instr_id` order and checks counter values, so it cannot find GPU races, memory-ordering
   bugs or numerics of the real fp16 inner loops.
-- `megakernel/reference/torch_ref.py` (no torch here) and the numpy fast path in
-  `hf/safetensors.py`. No real checkpoint has been loaded (no downloads).
+- `megakernel/reference/torch_ref.py` (no torch here) and the numpy fast paths in
+  `hf/safetensors.py` and `quant/formats.py`. No real checkpoint or GGUF file has been
+  loaded (no downloads). The GGUF reader is tested only against files written by our own
+  writer; the llama q/k permutation follows llama.cpp's converter as remembered (verify).
+- The quantized HIP path (`mk_quant.h`, quantized tiles, `mk_matvec_quant_piece`): only its
+  arithmetic and tile order are mirrored in Python; the HIP code itself never compiled.
 - **All GPU code in `hip/`.** It has never been compiled: `hipcc` is not installed here
   (by the project rules). Expect compile errors first. The Python mirrors test the
   algorithms, not the HIP code itself: a transcription error between the two is not caught.

@@ -82,6 +82,12 @@ def rope_inv_freq(head_dim: int, theta: float, scaling: Optional[Mapping[str, An
                 smooth = (old / wl - lo) / (hi - lo)
                 out.append((1 - smooth) * f / factor + smooth * f)
         inv = out
+    elif kind == "factors":
+        # Per-frequency divisors, as GGUF files store Llama-3 scaling (tensor rope_freqs.weight).
+        fac = [float(x) for x in scaling["factors"]]
+        if len(fac) != len(inv):
+            raise UnsupportedModel(f"rope factors: {len(fac)} values for head_dim {d}")
+        inv = [f / g for f, g in zip(inv, fac)]
     else:
         raise UnsupportedModel(f"RoPE scaling {kind!r} is not supported (only default and llama3)")
     return [_f32(x) for x in inv]
@@ -129,7 +135,7 @@ def parse_config(cfg: Mapping[str, Any], generation: Optional[Mapping[str, Any]]
             if int(x) not in ids:
                 ids.append(int(x))
     scaling = cfg.get("rope_scaling")
-    if scaling and scaling.get("rope_type", scaling.get("type")) not in (None, "default", "llama3"):
+    if scaling and scaling.get("rope_type", scaling.get("type")) not in (None, "default", "llama3", "factors"):
         raise UnsupportedModel(f"rope_scaling {scaling!r} is not supported")
     mc = ModelConfig(
         family=mt, dims=dims, rms_eps=float(cfg.get("rms_norm_eps", 1e-6)),

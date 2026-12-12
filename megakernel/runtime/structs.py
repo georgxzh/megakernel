@@ -93,7 +93,8 @@ class MkBuildInfo(C.Structure):
         ("off_params_seed", C.c_uint32), ("off_params_top_k", C.c_uint32),
         ("off_layer_b_qkv", C.c_uint32), ("off_layer_ln2", C.c_uint32),
         ("off_params_parity", C.c_uint32),
-        ("_reserved", C.c_uint32 * 7),
+        ("qgroup", C.c_uint32), ("qkt", C.c_uint32), ("q8_rpt", C.c_uint32), ("q4_rpt", C.c_uint32),
+        ("_reserved", C.c_uint32 * 3),
     ]
 
 

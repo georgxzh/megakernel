@@ -12,6 +12,11 @@
 // activation (4 x v_dot2_f32_f16), so LDS reads are conflict-free and the activation chunk
 // is shared by all rows of the wave. Partial sums stay in registers across the k tiles of a
 // row group, then one wave reduction per row adds them into ybuf.
+//
+// Quantized tiles (mk_quant.h, DESIGN §12a): thread t handles data chunks t and t + 256 of
+// the page (row = chunk / dchunks), dequantizes the chunk, dots it with the matching 16 or 32
+// activations and scales the partial sum by its group's scale. The dchunks lanes of one row
+// sit in one wave, so a segmented shuffle reduction gives the row sum.
 #pragma once
 
 #include "mk_stream.h"
@@ -104,6 +109,65 @@ MK_DEV void mk_fill_f16(MkLds& s, const mk_half* src, uint32_t kp0, uint32_t kpn
   }
 }
 
+// ---- quantized tiles ----------------------------------------------------------------------
+// One activation piece of a quantized job (uniform branch: j.fmt is the same for the whole
+// instruction). Consumes rg_total * nkt pages in the order of mk_mv_pos.
+MK_DEV void mk_matvec_quant_piece(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, const MkJob& j, uint32_t nkt) {
+  const uint4* act4 = mk_act4(s);
+  const bool q8 = j.fmt == MK_FMT_INT8;
+  const uint32_t dch = mk_q_dchunks(j.fmt);  // 16 (int8) or 8 (int4) chunks per tile row
+  const uint32_t epc = MK_QKT / dch;         // elements per chunk: 16 or 32
+  for (uint32_t seg = 0; seg < j.nseg; ++seg) {
+    for (uint32_t rg = 0; rg < j.rg[seg]; ++rg) {
+      float acc[MK_QITEMS_PER_THREAD];
+#pragma unroll
+      for (int i = 0; i < MK_QITEMS_PER_THREAD; ++i) acc[i] = 0.f;
+      for (uint32_t kt = 0; kt < nkt; ++kt) {
+        mk_ring_step(s, r, g, p, [&](const _Float16* page) {
+          const uint4* pg = reinterpret_cast<const uint4*>(page);
+          const uint16_t* ps = reinterpret_cast<const uint16_t*>(pg + j.rpt * dch);
+#pragma unroll
+          for (int i = 0; i < MK_QITEMS_PER_THREAD; ++i) {
+            const uint32_t item = threadIdx.x + uint32_t(i) * MK_BLOCK_THREADS;
+            const uint32_t row = item / dch, ci = item - row * dch;
+            if (row < j.rpt) {
+              const uint4 qv = pg[item];
+              const float sc = mk_half_bits_to_f(ps[row * MK_QGPT + (q8 ? (ci >> 1) : ci)]);
+              const uint32_t a4 = (kt * MK_QKT + ci * epc) / MK_CHUNK_HALVES;  // uint4 index into act
+              float part;
+              if (q8) {
+                uint32_t x[8];
+                const uint4 x0 = act4[a4], x1 = act4[a4 + 1];
+                x[0] = x0.x; x[1] = x0.y; x[2] = x0.z; x[3] = x0.w;
+                x[4] = x1.x; x[5] = x1.y; x[6] = x1.z; x[7] = x1.w;
+                part = mk_q8_dot16(qv, x);
+              } else {
+                uint32_t x[16];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                  const uint4 xc = act4[a4 + c];
+                  x[4 * c] = xc.x; x[4 * c + 1] = xc.y; x[4 * c + 2] = xc.z; x[4 * c + 3] = xc.w;
+                }
+                part = mk_q4_dot32(qv, x);
+              }
+              acc[i] = fmaf(sc, part, acc[i]);
+            }
+          }
+        });
+      }
+#pragma unroll
+      for (int i = 0; i < MK_QITEMS_PER_THREAD; ++i) {
+        const float v = mk_seg_sum(acc[i], dch);  // all lanes take part
+        const uint32_t item = threadIdx.x + uint32_t(i) * MK_BLOCK_THREADS;
+        const uint32_t row = item / dch, ci = item - row * dch;
+        const uint32_t grow = rg * j.rpt + row;
+        // one lane per row; rows are disjoint across threads, so += needs no atomics
+        if (ci == 0u && row < j.rpt && grow < j.nrows[seg]) s.ybuf[j.yoff[seg] + grow] += v;
+      }
+    }
+  }
+}
+
 // ---- the engine --------------------------------------------------------------------------
 // Consumes exactly j.n_tiles pages from the ring. On return ybuf[yoff[s] + r] holds row r of
 // segment s and all threads may read it. `fill(kp0, kpn)` stages one activation piece.
@@ -115,11 +179,15 @@ MK_DEV void mk_matvec(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, const M
   for (uint32_t piece = 0; piece < j.npieces; ++piece) {
     const uint32_t kp0 = j.k0 + piece * MK_ACT_PIECE;
     const uint32_t kpn = mk_min(MK_ACT_PIECE, j.k0 + j.kn - kp0);
-    const uint32_t nkt = mk_cdiv(kpn, MK_KT);
+    const uint32_t nkt = mk_cdiv(kpn, j.kt);
     // SYNC POINT (LDS): all waves are done with the previous piece before it is overwritten.
     // (The first barrier of mk_ring_step makes the new piece visible before any compute.)
     __syncthreads();
     fill(kp0, kpn);
+    if (j.fmt != MK_FMT_FP16) {
+      mk_matvec_quant_piece(s, r, g, p, j, nkt);
+      continue;
+    }
     for (uint32_t seg = 0; seg < j.nseg; ++seg) {
       for (uint32_t rg = 0; rg < j.rg[seg]; ++rg) {
         float acc[MK_ROWS_PER_WAVE];

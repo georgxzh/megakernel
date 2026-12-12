@@ -4,6 +4,19 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-12 — Phase 6: quantization
+- Added `megakernel/quant/`: int8 / int4 formats (groups of 32, fp16 scales; GGUF Q8_0 /
+  Q4_0 compatible), llama.cpp reference quantizers, `QuantConfig`, GGUF v2/v3 reader/writer
+  and `GgufSource` (HF view of a GGUF model, llama q/k un-permutation, `rope_freqs`).
+- HIP (untested): `mk_quant.h`; byte-based tiles with scales in `mk_stream.h`; quantized
+  matvec path; `MkBuildInfo` reports `qgroup/qkt/q8_rpt/q4_rpt` (from reserved words).
+- Scheduler: `ScheduleConfig.k_align`; generated header gains `MK_SCHED_QGROUP/QKT/Q8_RPT/Q4_RPT`.
+- Runtime: quantized packing (separate tied-head copy), emulator int8/int4 matvec,
+  `EngineConfig.quant`, `open_engine` accepts `.gguf`; references quantize-dequantize.
+- RoPE: `rope_scaling = {"rope_type": "factors"}` for GGUF frequency factors.
+- Fix: safetensors reader closes the file when it rejects it.
+- Tests: `test_quant.py` (27); 142 total, all passing. DESIGN §7a, §12a, D12–D14.
+
 ### 2026-12-12 — Phase 5: host Python package
 - Added `megakernel/hf/` (safetensors reader/writer, dtype conversion, HF config parsing),
   `megakernel/runtime/` (weight packing, programs, ctypes structs, `HipDevice` binding

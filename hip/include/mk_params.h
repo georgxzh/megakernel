@@ -22,8 +22,8 @@ typedef uint16_t mk_half;
 
 // Weight formats (Phase 6 adds the quantized ones; the kernel rejects unknown formats).
 #define MK_FMT_FP16 0u
-#define MK_FMT_INT8 1u  // Phase 6
-#define MK_FMT_INT4 2u  // Phase 6
+#define MK_FMT_INT8 1u  // groups of 32, fp16 scale, x = d*q (GGUF Q8_0)
+#define MK_FMT_INT4 2u  // groups of 32, fp16 scale, x = d*(q-8) (GGUF Q4_0)
 
 // Model feature flags (MkModel.flags)
 #define MK_MODEL_QKV_BIAS 0x1u
@@ -35,8 +35,8 @@ typedef uint16_t mk_half;
 #define MK_SAMPLE_GREEDY 2u  // argmax regardless of temperature
 
 typedef struct MkMatrix {
-  const void* w;        // fp16: [rows][cols] row-major
-  const mk_half* scale; // quantized formats: group scales (Phase 6); NULL for fp16
+  const void* w;        // fp16: [rows][cols] row-major. int8/int4: quant data [rows][cols*bits/8] (mk_quant.h)
+  const mk_half* scale; // int8/int4: fp16 group scales [rows][cols/32]; NULL for fp16
   uint32_t fmt;         // MK_FMT_*
   uint32_t _pad;
 } MkMatrix;
@@ -136,7 +136,8 @@ typedef struct MkBuildInfo {
   uint32_t off_params_m, off_params_pos, off_params_stop_ids, off_params_seed, off_params_top_k;
   uint32_t off_layer_b_qkv, off_layer_ln2;
   uint32_t off_params_parity;
-  uint32_t _reserved[7];
+  uint32_t qgroup, qkt, q8_rpt, q4_rpt;  // quantized tile geometry (Phase 6)
+  uint32_t _reserved[3];
 } MkBuildInfo;
 
 typedef struct MkDeviceInfo {

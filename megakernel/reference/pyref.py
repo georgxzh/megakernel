@@ -12,9 +12,10 @@ Only for tiny models: it is pure Python. Use ``reference/torch_ref.py`` for real
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from ..hf.config import EMBED, FINAL_NORM, LM_HEAD, ModelConfig, layer_names
+from ..quant.formats import QuantConfig, get_format, quant_dequant
 
 
 def _rows(flat: Sequence[float], cols: int) -> List[List[float]]:
@@ -31,9 +32,11 @@ def _rms(x: Sequence[float], w: Sequence[float], eps: float) -> List[float]:
 
 
 class PyReference:
-    def __init__(self, mc: ModelConfig, src, fp16_weights: bool = True):
+    def __init__(self, mc: ModelConfig, src, fp16_weights: bool = True, quant: Optional[QuantConfig] = None):
         """``src``: an object with ``floats(name)`` (hf.Checkpoint). With ``fp16_weights``
-        the weights are first rounded to fp16, like the engine stores them."""
+        the weights are first rounded to fp16, like the engine stores them. With ``quant``,
+        each matrix the engine would quantize is quantized and dequantized the same way
+        (``"source"`` keeps the source values: a GGUF tensor's floats are already dequantized)."""
         import struct
 
         self.mc = mc
@@ -47,16 +50,29 @@ class PyReference:
                 v = list(struct.unpack(f"<{len(v)}e", struct.pack(f"<{len(v)}e", *v)))
             return v
 
+        def mat(name: str, kind: str, cols: int) -> List[List[float]]:
+            f = quant.format_of(kind) if quant else None
+            if f is None:
+                return _rows(get(name), cols)
+            v = src.floats(name)
+            if f != "source":
+                v = quant_dequant(get_format(f), v, len(v) // cols, cols)
+            return _rows(v, cols)
+
         D = self.D
         self.embed = _rows(get(EMBED), D)
-        self.lm = self.embed if mc.tie_word_embeddings else _rows(get(LM_HEAD), D)
+        lm_q = quant.format_of("lm_head") if quant else None
+        if mc.tie_word_embeddings:
+            self.lm = mat(EMBED, "lm_head", D) if lm_q else self.embed
+        else:
+            self.lm = mat(LM_HEAD, "lm_head", D)
         self.ln_f = get(FINAL_NORM)
         self.layers: List[Dict[str, object]] = []
         for l in range(m.n_layers):
             n = layer_names(l)
-            L = dict(q=_rows(get(n.q), D), k=_rows(get(n.k), D), v=_rows(get(n.v), D),
-                     o=_rows(get(n.o), self.H * self.d), gate=_rows(get(n.gate), D), up=_rows(get(n.up), D),
-                     down=_rows(get(n.down), self.F), ln1=get(n.ln1), ln2=get(n.ln2))
+            L = dict(q=mat(n.q, "qkv", D), k=mat(n.k, "qkv", D), v=mat(n.v, "qkv", D),
+                     o=mat(n.o, "o", self.H * self.d), gate=mat(n.gate, "gate", D), up=mat(n.up, "up", D),
+                     down=mat(n.down, "down", self.F), ln1=get(n.ln1), ln2=get(n.ln2))
             if m.qkv_bias:
                 L.update(qb=get(n.q_bias), kb=get(n.k_bias), vb=get(n.v_bias))
             if m.qk_norm:

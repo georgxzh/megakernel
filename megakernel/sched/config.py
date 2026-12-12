@@ -123,6 +123,9 @@ class ScheduleConfig:
     interleave: bool = False  # interleave stage ranks; no gain in the simulator with "nondelay"
     blocks_per_worker: float = 2.0  # target instructions per worker per stage
     row_align: int = 16
+    # Alignment of every K range an instruction starts at (split-K chunks of O and down).
+    # 8 for fp16 (16-byte rows); the quantization group (32) when any matrix is quantized.
+    k_align: int = ALIGN_ELEMS
 
     def resolve(self, dims: ModelDims) -> "ResolvedConfig":
         W = self.num_workers
@@ -151,6 +154,11 @@ class ScheduleConfig:
             raise ValueError(f"qkv_rows={qkv_rows} must be an even divisor of head_dim={d}")
 
         o_chunks = 1 if self.deterministic else dims.n_kv_heads
+        if o_chunks > 1 and (dims.group_size * dims.head_dim) % self.k_align:
+            # O-projection chunks follow KV groups; they must start on a quantization group.
+            o_chunks = next((c for c in range(dims.n_kv_heads, 0, -1)
+                            if dims.n_kv_heads % c == 0
+                            and (dims.n_kv_heads // c * dims.group_size * dims.head_dim) % self.k_align == 0), 1)
         o_rows = min(self.o_rows or rows_for(dims.hidden, math.ceil(target / o_chunks)), MAX_INSTR_ROWS)
 
         # gate and up rows of one block are both held in the LDS output buffer
@@ -164,12 +172,20 @@ class ScheduleConfig:
         # A chunk need not fit the LDS activation region: the kernel walks an instruction's K
         # range through that region in ACT_FP16_CAPACITY-sized pieces (DESIGN §12). In split-K
         # mode we still prefer chunks that fit, so each chunk's input is loaded only once.
+        ka = self.k_align
+        if ka < 1 or ka % ALIGN_ELEMS:
+            raise ValueError(f"k_align={ka} must be a positive multiple of {ALIGN_ELEMS}")
+        for name, v in (("hidden", dims.hidden), ("intermediate", dims.intermediate), ("q_dim", dims.q_dim)):
+            if v % ka:
+                raise ValueError(f"{name}={v} is not a multiple of k_align={ka} (quantization group)")
+        # A K chunk is a multiple of gu_rows (one GATE_UP block per chunk) and of k_align.
+        step = gu_rows * ka // math.gcd(gu_rows, ka)
         k_chunk = math.ceil(dims.intermediate / down_chunks_req)
-        k_chunk = math.ceil(k_chunk / gu_rows) * gu_rows
+        k_chunk = math.ceil(k_chunk / step) * step
         if not self.deterministic and self.down_chunks is None:
-            while k_chunk > ACT_FP16_CAPACITY:
+            while k_chunk > ACT_FP16_CAPACITY and k_chunk > step:
                 down_chunks_req += 1
-                k_chunk = math.ceil(math.ceil(dims.intermediate / down_chunks_req) / gu_rows) * gu_rows
+                k_chunk = math.ceil(math.ceil(dims.intermediate / down_chunks_req) / step) * step
         down_chunks = math.ceil(dims.intermediate / k_chunk)
         down_rows = min(self.down_rows or rows_for(dims.hidden, math.ceil(target / down_chunks)), MAX_INSTR_ROWS)
 

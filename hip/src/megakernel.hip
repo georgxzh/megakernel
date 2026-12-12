@@ -55,7 +55,11 @@ __host__ __device__ inline void mk_fill_build_info(MkBuildInfo* o) {
   o->off_layer_b_qkv = offsetof(MkLayer, b_qkv);
   o->off_layer_ln2 = offsetof(MkLayer, ln2);
   o->off_params_parity = offsetof(MkParams, parity);
-  for (int i = 0; i < 7; ++i) o->_reserved[i] = 0;
+  o->qgroup = MK_QGROUP;
+  o->qkt = MK_QKT;
+  o->q8_rpt = MK_SCHED_Q8_RPT;
+  o->q4_rpt = MK_SCHED_Q4_RPT;
+  for (int i = 0; i < 3; ++i) o->_reserved[i] = 0;
 }
 
 extern "C" __global__ void mk_query(MkBuildInfo* out, int32_t* wave_probe) {

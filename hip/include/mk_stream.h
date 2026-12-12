@@ -19,6 +19,7 @@
 // barrier at the start of step cons-1. tests/unit/test_kernel_logic.py checks this rule.
 #pragma once
 
+#include "mk_quant.h"
 #include "mk_sync.h"
 #include "mk_util.h"
 
@@ -28,17 +29,24 @@
 // Tile descriptors
 // ---------------------------------------------------------------------------------------
 struct MkTile {
-  const _Float16* src;    // first row in global memory
-  uint32_t stride;        // halves between consecutive rows in global memory
-  uint32_t row_len;       // valid halves per row (multiple of 8)
+  const char* src;        // first row in global memory
+  uint32_t stride;        // bytes between consecutive rows in global memory
+  uint32_t row_chunks;    // valid 16-byte chunks per row
   uint32_t nrows;         // valid rows
   uint32_t pitch_chunks;  // LDS row pitch in 16-byte chunks
+  uint32_t data_chunks;   // page chunks holding data (MK_PAGE_CHUNKS for fp16 and KV tiles)
+  // Quantized tiles only (sc == nullptr otherwise): fp16 scales of the tile's groups,
+  // row r at sc + r * sc_stride, sc_groups valid groups per row (<= MK_QGPT). They go to
+  // the page right after the data chunks, MK_QGPT per row.
+  const uint16_t* sc;
+  uint32_t sc_stride;     // halves between rows of the scale array
+  uint32_t sc_groups;
 };
 
 #define MK_JOB_NONE 0u
 #define MK_JOB_MATVEC 1u
 #define MK_JOB_ATTN 2u
-#define MK_JOB_BAD 3u  // unsupported weight format: no tiles, the op raises an error
+#define MK_JOB_BAD 3u  // unsupported / inconsistent weight format: no tiles, the op raises an error
 
 // The tile stream of one instruction. Built by mk_make_job() both by the streamer (issue
 // side) and by the op (consume side), so the two always agree on order and count.
@@ -46,8 +54,11 @@ struct MkJob {
   uint32_t kind;
   uint32_t n_tiles;
   // ---- matvec: up to two row segments of row-major matrices sharing one K range ----
-  const _Float16* w[2];
-  uint32_t ld;                   // leading dimension (halves) of both matrices
+  const char* w[2];              // data of each segment's matrix
+  const uint16_t* sc[2];         // quantized formats: scale arrays (fp16 bits)
+  uint32_t fmt;                  // MK_FMT_* (both segments share it)
+  uint32_t kt, rpt;              // K elements and rows per tile (MK_KT/MK_RPT or MK_QKT/mk_q_rpt)
+  uint32_t ld;                   // leading dimension (K elements) of both matrices
   uint32_t row0[2], nrows[2], yoff[2];
   uint32_t nseg;
   uint32_t k0, kn;               // K range [k0, k0 + kn)
@@ -64,12 +75,12 @@ MK_DEV uint32_t mk_attn_tk(uint32_t d) { return mk_min(MK_PAGE_BYTES / (2u * d),
 MK_DEV void mk_job_matvec(MkJob& j, uint32_t nseg) {
   j.kind = MK_JOB_MATVEC;
   j.nseg = nseg;
-  j.rg[0] = mk_cdiv(j.nrows[0], MK_RPT);
-  j.rg[1] = nseg > 1 ? mk_cdiv(j.nrows[1], MK_RPT) : 0u;
+  j.rg[0] = mk_cdiv(j.nrows[0], j.rpt);
+  j.rg[1] = nseg > 1 ? mk_cdiv(j.nrows[1], j.rpt) : 0u;
   j.rg_total = j.rg[0] + j.rg[1];
   j.npieces = mk_cdiv(j.kn, MK_ACT_PIECE);
-  j.full_kt = MK_ACT_PIECE / MK_KT;
-  j.last_kt = mk_cdiv(j.kn - (j.npieces - 1u) * MK_ACT_PIECE, MK_KT);
+  j.full_kt = MK_ACT_PIECE / j.kt;
+  j.last_kt = mk_cdiv(j.kn - (j.npieces - 1u) * MK_ACT_PIECE, j.kt);
   j.n_tiles = j.rg_total * ((j.npieces - 1u) * j.full_kt + j.last_kt);
 }
 
@@ -131,14 +142,24 @@ MK_DEV MkJob mk_make_job(const MkParams& p, const MkIns& ins) {
       return j;
   }
   const uint32_t nseg = mat[1] ? 2u : 1u;
+  const uint32_t fmt = mat[0]->fmt;
+  const bool quant = mk_fmt_quantized(fmt);
+  // Quantized K ranges start on a group (the scheduler's k_align, DESIGN §7a).
+  bool ok = fmt == MK_FMT_FP16 || (quant && j.ld % MK_QGROUP == 0u && j.k0 % MK_QGROUP == 0u &&
+                                   j.kn % MK_QGROUP == 0u);
   for (uint32_t s = 0; s < nseg; ++s) {
-    if (mat[s]->fmt != MK_FMT_FP16) {  // Phase 6 adds the quantized tile formats
-      j.kind = MK_JOB_BAD;
-      j.n_tiles = 0;
-      return j;
-    }
-    j.w[s] = reinterpret_cast<const _Float16*>(mat[s]->w);
+    ok = ok && mat[s]->fmt == fmt && (!quant || mat[s]->scale != nullptr);
+    j.w[s] = reinterpret_cast<const char*>(mat[s]->w);
+    j.sc[s] = reinterpret_cast<const uint16_t*>(mat[s]->scale);
   }
+  if (!ok) {
+    j.kind = MK_JOB_BAD;
+    j.n_tiles = 0;
+    return j;
+  }
+  j.fmt = fmt;
+  j.kt = quant ? MK_QKT : MK_KT;
+  j.rpt = quant ? mk_q_rpt(fmt) : MK_RPT;
   mk_job_matvec(j, nseg);
   return j;
 }
@@ -164,21 +185,41 @@ MK_DEV MkTile mk_job_tile(const MkParams& p, const MkJob& j, uint32_t t) {
   MkTile tl;
   if (j.kind == MK_JOB_MATVEC) {
     const MkMvPos q = mk_mv_pos(j, t);
-    const uint32_t kb = j.k0 + q.piece * MK_ACT_PIECE + q.kt * MK_KT;
-    const uint32_t r0 = j.row0[q.seg] + q.rg * MK_RPT;
-    tl.src = j.w[q.seg] + size_t(r0) * j.ld + kb;
-    tl.stride = j.ld;
-    tl.row_len = mk_min(MK_KT, j.k0 + j.kn - kb);
-    tl.nrows = mk_min(MK_RPT, j.nrows[q.seg] - q.rg * MK_RPT);
-    tl.pitch_chunks = MK_KT / MK_CHUNK_HALVES;
+    const uint32_t kb = j.k0 + q.piece * MK_ACT_PIECE + q.kt * j.kt;
+    const uint32_t r0 = j.row0[q.seg] + q.rg * j.rpt;
+    const uint32_t klen = mk_min(j.kt, j.k0 + j.kn - kb);
+    tl.nrows = mk_min(j.rpt, j.nrows[q.seg] - q.rg * j.rpt);
+    if (j.fmt == MK_FMT_FP16) {
+      tl.src = j.w[q.seg] + (size_t(r0) * j.ld + kb) * 2u;
+      tl.stride = j.ld * 2u;
+      tl.row_chunks = klen / MK_CHUNK_HALVES;
+      tl.pitch_chunks = MK_KT / MK_CHUNK_HALVES;
+      tl.data_chunks = MK_PAGE_CHUNKS;
+      tl.sc = nullptr;
+      tl.sc_stride = tl.sc_groups = 0;
+    } else {
+      const uint32_t bits = mk_q_bits(j.fmt);
+      const uint32_t row_bytes = j.ld * bits / 8u;
+      tl.src = j.w[q.seg] + size_t(r0) * row_bytes + kb * bits / 8u;
+      tl.stride = row_bytes;
+      tl.row_chunks = klen * bits / 128u;
+      tl.pitch_chunks = mk_q_dchunks(j.fmt);
+      tl.data_chunks = j.rpt * tl.pitch_chunks;
+      tl.sc_stride = j.ld / MK_QGROUP;
+      tl.sc = j.sc[q.seg] + size_t(r0) * tl.sc_stride + kb / MK_QGROUP;
+      tl.sc_groups = klen / MK_QGROUP;
+    }
   } else {  // MK_JOB_ATTN
     const uint32_t d = p.m.head_dim;
     const uint32_t k0 = j.a + (t >> 1) * j.tk;
-    tl.src = ((t & 1u) ? j.vc : j.kc) + size_t(k0) * d;
-    tl.stride = d;
-    tl.row_len = d;
+    tl.src = reinterpret_cast<const char*>(((t & 1u) ? j.vc : j.kc) + size_t(k0) * d);
+    tl.stride = d * 2u;
+    tl.row_chunks = d / MK_CHUNK_HALVES;
     tl.nrows = mk_min(j.tk, j.pend - k0);
     tl.pitch_chunks = d / MK_CHUNK_HALVES;
+    tl.data_chunks = MK_PAGE_CHUNKS;
+    tl.sc = nullptr;
+    tl.sc_stride = tl.sc_groups = 0;
   }
   return tl;
 }
@@ -188,6 +229,7 @@ MK_DEV MkTile mk_job_tile(const MkParams& p, const MkJob& j, uint32_t t) {
 // ---------------------------------------------------------------------------------------
 struct MkRegs {
   uint4 v[MK_REG_STAGES][MK_CHUNKS_PER_THREAD];
+  uint32_t sc[MK_REG_STAGES][MK_QSC_PER_THREAD];  // fp16 scale bits of quantized tiles
 };
 
 struct MkRing {
@@ -200,6 +242,8 @@ struct MkRing {
   uint32_t issued;      // sequence number of the next tile to issue
   uint32_t cons;        // tiles whose compute has started
   uint32_t stage_seq[MK_REG_STAGES];
+  uint32_t stage_data[MK_REG_STAGES];  // page chunks the stage's data occupies
+  uint32_t stage_nsc[MK_REG_STAGES];   // scales to store after the data (0: not quantized)
 };
 
 // Loads one instruction. The address is uniform, so readfirstlane keeps every word in SGPRs.
@@ -221,7 +265,11 @@ MK_DEV void mk_ring_init(MkRing& r, const MkParams& p, const MkIns* q, uint32_t 
   r.issued = 0;
   r.cons = 0;
 #pragma unroll
-  for (int s = 0; s < MK_REG_STAGES; ++s) r.stage_seq[s] = MK_STAGE_EMPTY;
+  for (int s = 0; s < MK_REG_STAGES; ++s) {
+    r.stage_seq[s] = MK_STAGE_EMPTY;
+    r.stage_data[s] = 0;
+    r.stage_nsc[s] = 0;
+  }
 }
 
 // Moves the issue cursor past exhausted instructions, at most one beyond exec_ins.
@@ -244,25 +292,35 @@ MK_DEV bool mk_ring_room(const MkRing& r) {
   return r.issued + 2u <= r.cons + MK_NUM_PAGES && r.iss_tile < r.job.n_tiles;
 }
 
-// Global -> VGPR for one tile. Chunks outside the valid rows/columns become zero, so the
-// compute loops never need ragged-edge checks (the activation padding is zeroed as well).
-MK_DEV void mk_tile_load(const MkTile& t, uint4 (&v)[MK_CHUNKS_PER_THREAD]) {
+// Global -> VGPR for one tile. Chunks outside the valid rows/columns become zero (and so do
+// scales), so the compute loops never need ragged-edge checks: zero data times a zero scale
+// or a zero-padded activation contributes nothing.
+MK_DEV void mk_tile_load(const MkTile& t, uint4 (&v)[MK_CHUNKS_PER_THREAD], uint32_t (&sc)[MK_QSC_PER_THREAD]) {
 #pragma unroll
   for (int c = 0; c < MK_CHUNKS_PER_THREAD; ++c) {
     const uint32_t chunk = threadIdx.x + uint32_t(c) * MK_BLOCK_THREADS;
     const uint32_t row = chunk / t.pitch_chunks;
-    const uint32_t col = (chunk - row * t.pitch_chunks) * MK_CHUNK_HALVES;
-    if (row < t.nrows && col < t.row_len) {
-      v[c] = *reinterpret_cast<const uint4*>(t.src + size_t(row) * t.stride + col);  // weights: cached load
+    const uint32_t col = chunk - row * t.pitch_chunks;
+    if (chunk < t.data_chunks && row < t.nrows && col < t.row_chunks) {
+      v[c] = *reinterpret_cast<const uint4*>(t.src + size_t(row) * t.stride + col * 16u);  // weights: cached load
     } else {
       v[c] = make_uint4(0u, 0u, 0u, 0u);
     }
+  }
+#pragma unroll
+  for (int i = 0; i < MK_QSC_PER_THREAD; ++i) {
+    const uint32_t s = threadIdx.x + uint32_t(i) * MK_BLOCK_THREADS;
+    const uint32_t row = s / MK_QGPT, grp = s % MK_QGPT;
+    sc[i] = (t.sc != nullptr && row < t.nrows && grp < t.sc_groups) ? uint32_t(t.sc[size_t(row) * t.sc_stride + grp])
+                                                                     : 0u;
   }
 }
 
 MK_DEV void mk_ring_issue_into(MkRing& r, MkRegs& g, const MkParams& p, int st) {
   const MkTile t = mk_job_tile(p, r.job, r.iss_tile);
-  mk_tile_load(t, g.v[st]);
+  mk_tile_load(t, g.v[st], g.sc[st]);
+  r.stage_data[st] = t.data_chunks;
+  r.stage_nsc[st] = t.sc != nullptr ? (t.data_chunks / t.pitch_chunks) * MK_QGPT : 0u;
   r.stage_seq[st] = r.issued;
   r.issued++;
   r.iss_tile++;
@@ -281,10 +339,24 @@ MK_DEV void mk_ring_issue(MkRing& r, MkRegs& g, const MkParams& p, bool advance 
 
 // VGPR -> LDS. The compiler inserts s_waitcnt vmcnt before the ds_write; loads of other
 // stages stay in flight (verify in the ISA that it does not wait for vmcnt(0)).
+// A quantized tile writes only its data chunks, then its scales behind them, so no two
+// threads write the same bytes of the page.
 MK_DEV void mk_ring_commit(MkLds& s, MkRing& r, MkRegs& g, int st) {
   uint4* page = mk_page4(s, r.stage_seq[st] % MK_NUM_PAGES);
+  const uint32_t nd = r.stage_data[st], nsc = r.stage_nsc[st];
 #pragma unroll
-  for (int c = 0; c < MK_CHUNKS_PER_THREAD; ++c) page[threadIdx.x + c * MK_BLOCK_THREADS] = g.v[st][c];
+  for (int c = 0; c < MK_CHUNKS_PER_THREAD; ++c) {
+    const uint32_t idx = threadIdx.x + uint32_t(c) * MK_BLOCK_THREADS;
+    if (idx < nd) page[idx] = g.v[st][c];
+  }
+  if (nsc != 0u) {
+    uint16_t* ps = reinterpret_cast<uint16_t*>(page + nd);
+#pragma unroll
+    for (int i = 0; i < MK_QSC_PER_THREAD; ++i) {
+      const uint32_t idx = threadIdx.x + uint32_t(i) * MK_BLOCK_THREADS;
+      if (idx < nsc) ps[idx] = uint16_t(g.sc[st][i]);
+    }
+  }
   r.stage_seq[st] = MK_STAGE_EMPTY;
 }
 

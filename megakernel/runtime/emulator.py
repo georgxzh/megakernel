@@ -30,9 +30,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .. import kernel_ref as kr
 from ..isa import INSTR_WORDS, U32, Flag, Instruction, IsaError, Op, QkvKind
+from ..quant.formats import BY_ID as QBY_ID
+from ..quant.formats import QGROUP, dequantize_group
 from .device import Device, DeviceCaps, DeviceError, Pending, Ready
 from .structs import (MK_COUNTER_STRIDE, MK_ERR_BAD_ARGS, MK_ERR_BAD_FORMAT, MK_ERR_BAD_OPCODE, MK_ERR_TIMEOUT,
-                      MK_FMT_FP16, MK_MAX_STOP, MK_MODEL_QK_NORM, MK_SAMPLE_GREEDY, MK_SAMPLE_SKIP, MkCand,
+                      MK_FMT_FP16, MK_FMT_INT4, MK_FMT_INT8, MK_MAX_STOP, MK_MODEL_QK_NORM, MK_SAMPLE_GREEDY, MK_SAMPLE_SKIP, MkCand,
                       MkLayer, MkMatrix, MkParams, MkState)
 
 RESID_MID, RESID_OUT = 0, 1
@@ -183,15 +185,32 @@ class _Launch:
     def counter(self, c: int) -> int:
         return self.p.counters + 4 * MK_COUNTER_STRIDE * c
 
-    def check_fmt(self, mat: MkMatrix, ins: Instruction):
-        if mat.fmt != MK_FMT_FP16:
-            self.raise_(MK_ERR_BAD_FORMAT, ins.instr_id, 0, mat.fmt, MK_FMT_FP16)
+    def check_fmt(self, mats: Sequence[MkMatrix], ins: Instruction, ld: int, k0: int, kn: int):
+        """mk_make_job's format checks: one format per job, known formats, quantized K ranges
+        on whole groups, scale arrays present."""
+        fmt = mats[0].fmt
+        quant = fmt in (MK_FMT_INT8, MK_FMT_INT4)
+        ok = fmt == MK_FMT_FP16 or (quant and ld % QGROUP == 0 and k0 % QGROUP == 0 and kn % QGROUP == 0)
+        ok = ok and all(m.fmt == fmt and (not quant or m.scale) for m in mats)
+        if not ok:
+            self.raise_(MK_ERR_BAD_FORMAT, ins.instr_id, 0, mats[0].fmt, MK_FMT_FP16)
 
     def matvec(self, mat: MkMatrix, ld: int, rows: range, k0: int, act: Sequence[float]) -> List[float]:
         out = []
         n = len(act)
+        if mat.fmt == MK_FMT_FP16:
+            for r in rows:
+                w = self.d.rd("e", mat.w + 2 * (r * ld + k0), n)
+                out.append(math.fsum(a * b for a, b in zip(w, act)))
+            return out
+        fmt = QBY_ID[mat.fmt]
+        gb, ng = fmt.group_bytes, ld // QGROUP
         for r in rows:
-            w = self.d.rd("e", mat.w + 2 * (r * ld + k0), n)
+            data = self.d.download(mat.w + (r * ld + k0) * fmt.bits // 8, n * fmt.bits // 8)
+            sc = self.d.rd("H", mat.scale + 2 * (r * ng + k0 // QGROUP), n // QGROUP)
+            w: List[float] = []
+            for g in range(n // QGROUP):
+                w += dequantize_group(fmt, sc[g], data[g * gb:(g + 1) * gb])
             out.append(math.fsum(a * b for a, b in zip(w, act)))
         return out
 
@@ -280,7 +299,7 @@ class _Launch:
         a = ins.args
         rs, rc, fh, kind = a["row_start"], a["row_count"], a["head"], a["kind"]
         Lw = self.layer(l)
-        self.check_fmt(Lw.qkv, ins)
+        self.check_fmt([Lw.qkv], ins, D, 0, D)
         x = self.layer_input(l, bool(ins.flags & Flag.EMBED_INPUT), ins)
         act = self.norm_act(x, Lw.ln1)
         y = self.matvec(Lw.qkv, D, range(rs, rs + rc), 0, act)
@@ -369,8 +388,8 @@ class _Launch:
         l, a = ins.layer, ins.args
         rs, rc, ks, kc = a["row_start"], a["row_count"], a["k_start"], a["k_count"]
         Lw = self.layer(l)
-        self.check_fmt(Lw.o, ins)
         qd = self.H * self.dh
+        self.check_fmt([Lw.o], ins, qd, ks, kc)
         act = d.rd("e", p.attn_out + 2 * ks, kc)
         y = self.matvec(Lw.o, qd, range(rs, rs + rc), ks, act)
         first = bool(ins.flags & Flag.FIRST_K_CHUNK)
@@ -383,8 +402,7 @@ class _Launch:
         l, a = ins.layer, ins.args
         rs, rc = a["row_start"], a["row_count"]
         Lw = self.layer(l)
-        self.check_fmt(Lw.gate, ins)
-        self.check_fmt(Lw.up, ins)
+        self.check_fmt([Lw.gate, Lw.up], ins, self.D, 0, self.D)
         x = d.rd("f", self.resid(p.parity, l, RESID_MID), self.D)
         act = self.norm_act(x, Lw.ln2)
         g = self.matvec(Lw.gate, self.D, range(rs, rs + rc), 0, act)
@@ -397,7 +415,7 @@ class _Launch:
         l, a = ins.layer, ins.args
         rs, rc, ks, kc = a["row_start"], a["row_count"], a["k_start"], a["k_count"]
         Lw = self.layer(l)
-        self.check_fmt(Lw.down, ins)
+        self.check_fmt([Lw.down], ins, self.F, ks, kc)
         act = d.rd("e", p.h_buf + 2 * ks, kc)
         y = self.matvec(Lw.down, self.F, range(rs, rs + rc), ks, act)
         first = bool(ins.flags & Flag.FIRST_K_CHUNK)
@@ -410,7 +428,7 @@ class _Launch:
         p, d = self.p, self.d
         a = ins.args
         rs, rc, blk = a["row_start"], a["row_count"], a["block"]
-        self.check_fmt(p.lm_head, ins)
+        self.check_fmt([p.lm_head], ins, self.D, 0, self.D)
         x = d.rd("f", self.resid(p.parity, self.L - 1, RESID_OUT), self.D)
         act = self.norm_act(x, p.ln_f)
         y = [_f32(v) for v in self.matvec(p.lm_head, self.D, range(rs, rs + rc), 0, act)]

@@ -19,6 +19,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from megakernel import isa  # noqa: E402
+from megakernel.quant import formats as qf  # noqa: E402
 from megakernel.sched import config as cfg  # noqa: E402
 
 HEADER = os.path.join(ROOT, "hip", "include", "mk_isa.h")
@@ -82,6 +83,12 @@ def render() -> str:
     w(f"#define MK_SCHED_ATTN_MAX_OUT {cfg.ATTN_MAX_OUT}")
     w(f"#define MK_SCHED_SAMPLE_POOL_CAP {cfg.SAMPLE_POOL_CAP}")
     w(f"#define MK_SCHED_ALIGN_ELEMS {cfg.ALIGN_ELEMS}")
+    w("")
+    w("// Quantized weight formats (megakernel/quant/formats.py, DESIGN §7a / §12a)")
+    w(f"#define MK_SCHED_QGROUP {qf.QGROUP}")
+    w(f"#define MK_SCHED_QKT {qf.QKT}")
+    w(f"#define MK_SCHED_Q8_RPT {qf.INT8.rows_per_tile}")
+    w(f"#define MK_SCHED_Q4_RPT {qf.INT4.rows_per_tile}")
     w("")
     w("typedef struct MkIns { uint32_t w[MK_INSTR_WORDS]; } MkIns;")
     w("")

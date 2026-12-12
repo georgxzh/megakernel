@@ -321,9 +321,37 @@ All buffers are allocated once by the host. Shapes for a model with `L` layers, 
 | `lm_head` | `[V, D]` | row-major. Aliases `embedding` when tied (Qwen2.5 small, Llama-3.2): no copy needed |
 | `inv_freq` | `[d/2]` | fp32 |
 
-Quantized formats (Phase 6) add group-wise scale arrays next to each matrix. The
-`MkLayer` descriptor carries a `format` enum per matrix, so fp16, int8 and int4 layers can be
-mixed (for example, keeping the LM head at int8).
+### 7a. Quantized weights (Phase 6)
+
+Two formats, numerically identical to GGUF's Q8_0 and Q4_0, so a GGUF file repacks
+bit-exactly without requantizing:
+
+| Format | Group | Value | Bits/weight | Data row | Scales |
+|---|---|---|---|---|---|
+| `int8` (`MK_FMT_INT8`) | 32 along K, fp16 `d` | `d · q`, `q` int8 | 8.5 | `K` bytes | `[rows][K/32]` fp16 |
+| `int4` (`MK_FMT_INT4`) | 32 along K, fp16 `d` | `d · (q − 8)`, `q` ∈ 0..15 | 4.5 | `K/2` bytes | `[rows][K/32]` fp16 |
+
+- **Two arrays per matrix**: row-major quant data (`MkMatrix.w`) and row-major scales
+  (`MkMatrix.scale`). Every group is one (int4) or two (int8) whole 16-byte chunks. Inside an
+  int4 group, element `j` is the low nibble of byte `j` and element `j + 16` the high nibble
+  (GGUF order): one Q4_0 block's 16 `qs` bytes are exactly one chunk.
+- **Per matrix**: `MkMatrix.fmt` selects the format, so formats mix freely (the usual choice is
+  int4 everywhere and int8 for the LM head). `gate` and `up` must share a format, because
+  one `GATE_UP_SILU` instruction streams both.
+- **Fused QKV**: rows are reordered as in §5 (whole rows of data and scales; exact, because
+  groups run along K).
+- **Embedding**: always fp16 (one row is gathered per token; a quantized GGUF embedding is
+  dequantized at load). A *tied* LM head that is quantized gets its own quantized copy
+  (deviation D13).
+- **K alignment**: every K range an instruction starts must be a multiple of 32. The
+  scheduler's `k_align` option enforces this (down-projection chunks; O-projection chunks fall
+  back to fewer, larger chunks when `group_size · head_dim` is not a multiple of 32, D12).
+- **Quantizers**: llama.cpp's reference `quantize_row_q8_0` / `q4_0` (`megakernel/quant/formats.py`).
+- **GGUF**: `megakernel/quant/gguf.py` reads F32/F16/BF16/Q8_0/Q4_0 tensors and refuses
+  K-quants (re-quantize with `llama-quantize --pure`). For `llama` files, llama.cpp's
+  converter permutes q/k rows into GGML's interleaved-pair RoPE order. That is our §5 order,
+  but the loader restores HF order first so a single packing path serves both sources
+  **(verify against a real llama.cpp file)**.
 
 **Tiling (revised in Phase 4, deviation D7).** A *tile* is `MK_RPT` rows × `MK_KT` columns
 of the plain row-major matrix, filling one 8 KB page: `MK_KT` = wave × 8 halves (256 at
@@ -603,8 +631,40 @@ checked by `static_assert`): at most 512 output rows per instruction (the LDS re
 **Matvec inner loop (fp16).** Each wave owns a subset of the block's rows. Lanes stride along
 K, multiply with `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`, **verify availability on gfx11/12**)
 against the activation vector in LDS, and reduce with cross-lane shuffles (DPP), written for
-any wave size. Quantized variants (Phase 6) dequantize in registers right after the
-LDS read.
+any wave size. Quantized tiles are described in §12a.
+
+### 12a. Quantized tiles (Phase 6)
+
+A quantized tile is `MK_QKT` = 256 K elements of `rpt` rows, laid out in one page as
+`[rpt rows × dchunks data chunks][rpt × 8 fp16 scales]`:
+
+| Format | dchunks (16 B chunks per row) | rpt (rows per tile) | page bytes used |
+|---|---|---|---|
+| int8 | 16 | 30 | 8160 / 8192 |
+| int4 | 8 | 56 | 8064 / 8192 |
+
+- **K extent**: the same for every wave size, which keeps the global layout independent of the
+  build. `MK_ACT_PIECE` and `MK_KT` are multiples of 256, so activation pieces and the
+  activation zero-padding line up with quantized tiles.
+- **Streaming**: data chunks travel global → VGPR → LDS exactly like fp16 tiles. Each thread
+  also loads up to two 2-byte scales (`MK_QSC_PER_THREAD`). A commit writes only the data
+  chunks and then the scales behind them, so no two threads write the same bytes.
+- **Compute**: thread `t` handles chunks `t` and `t + 256` (row = chunk / dchunks). It
+  dequantizes with the fp16 magic-number trick: `0x6400 | u` is exactly `1024 + u` in fp16,
+  and a packed subtract of `1024 + offset` gives the signed value. It then dots with
+  `v_dot2_f32_f16` against 16 or 32 activations and multiplies the chunk's partial sum by its
+  group's scale (fp32). The `dchunks` lanes of one row are adjacent lanes of one wave, so a
+  segmented shuffle reduction gives each row's sum.
+- **Ragged edges**: rows and chunks outside the instruction are zero-filled (data and scales),
+  and the activation padding is zero.
+- **Validation**: `mk_make_job` returns `MK_JOB_BAD`, and the op raises `BAD_FORMAT`, for an
+  unknown format, mixed formats within one instruction, a missing scale array, or a K range
+  not aligned to 32.
+- **Python mirror**: `kernel_ref.py` mirrors the byte-level arithmetic, the page image and the
+  tile order, and the tests check them against a plain dequantized matvec.
+- **Known cost**: instruction row counts are not multiples of 30 or 56, so the last row group
+  of an instruction often fills its page only partly. This wastes ring slots, not bandwidth
+  (D14).
 
 ## 13. Sampling on the GPU
 
@@ -739,6 +799,9 @@ design assumes `H·d = D`.
 | D9 | Ties at the `K_cap`-th logit | May resolve differently from a global (value, index) sort when exactly equal logits straddle a block's `K_b` boundary. |
 | D10 | ~~Prefill still runs `LM_HEAD`~~ **Resolved in Phase 5** | Prefill uses a second program without `LM_HEAD`/`SAMPLE`. Prefill is still one launch per prompt token. |
 | D11 | RMSNorm output and SiLU(gate)·up are rounded to fp16 before the next matvec | Same as HF fp16 inference; differs from an fp32 reference by fp16 rounding only. |
+| D12 | Quantized K ranges start on a 32-element group | `k_align = 32` for quantized models. If `group_size · head_dim` is not a multiple of 32, the O-projection uses fewer, larger split-K chunks (e.g. 1 instead of 2): less overlap of attention and O-projection. None of the 7 target models is affected. |
+| D13 | A quantized tied LM head is a separate copy; the embedding stays fp16 | One gathered fp16 row per token is cheap; the LM head is streamed in full every token, so it is quantized. Costs extra memory (e.g. 151936 × 896 × 8.5 bits ≈ 145 MB for Qwen2.5-0.5B at int8). |
+| D14 | Quantized tiles hold 30 / 56 rows | Not a multiple of instruction row counts, so the last row group of an instruction often uses its page only partly (wasted ring slots, not bandwidth). Tuning item: align `*_rows` to these values for quantized models. |
 
 **Top risks, also carried in STATUS.md:**
 

@@ -22,6 +22,7 @@ import struct
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from .quant import formats as _qf
 from .sched.config import (ACT_REGION_BYTES, NUM_PAGES, PAGE_BYTES, SAMPLE_POOL_CAP, LM_CANDIDATES_CAP,
                            attn_keys_per_tile)
 
@@ -270,10 +271,19 @@ class MvJob:
     k0: int
     kn: int
     geom: KernelGeom
+    fmt: str = "fp16"  # "fp16", "int8" or "int4" (job.kt / job.rpt as in mk_make_job)
+
+    @property
+    def kt(self) -> int:
+        return self.geom.kt if self.fmt == "fp16" else _qf.QKT
+
+    @property
+    def rpt(self) -> int:
+        return self.geom.rpt if self.fmt == "fp16" else _qf.get_format(self.fmt).rows_per_tile
 
     @property
     def rg(self) -> List[int]:
-        return [math.ceil(n / self.geom.rpt) for _, n in self.segs]
+        return [math.ceil(n / self.rpt) for _, n in self.segs]
 
     @property
     def npieces(self) -> int:
@@ -281,11 +291,11 @@ class MvJob:
 
     @property
     def full_kt(self) -> int:
-        return self.geom.act_piece // self.geom.kt
+        return self.geom.act_piece // self.kt
 
     @property
     def last_kt(self) -> int:
-        return math.ceil((self.kn - (self.npieces - 1) * self.geom.act_piece) / self.geom.kt)
+        return math.ceil((self.kn - (self.npieces - 1) * self.geom.act_piece) / self.kt)
 
     @property
     def n_tiles(self) -> int:
@@ -308,9 +318,10 @@ def mv_tile(job: MvJob, t: int) -> MvTile:
     kt = rem - rgi * ktp
     seg = 0 if rgi < rg[0] else 1
     rgs = rgi - (rg[0] if seg else 0)
-    kb = job.k0 + piece * g.act_piece + kt * g.kt
+    kb = job.k0 + piece * g.act_piece + kt * job.kt
     row0, nrows = job.segs[seg]
-    return (seg, row0 + rgs * g.rpt, min(g.rpt, nrows - rgs * g.rpt), kb, min(g.kt, job.k0 + job.kn - kb))
+    R = job.rpt
+    return (seg, row0 + rgs * R, min(R, nrows - rgs * R), kb, min(job.kt, job.k0 + job.kn - kb))
 
 
 def mv_consume_order(job: MvJob) -> List[MvTile]:
@@ -320,12 +331,120 @@ def mv_consume_order(job: MvJob) -> List[MvTile]:
     for piece in range(job.npieces):
         kp0 = job.k0 + piece * g.act_piece
         kpn = min(g.act_piece, job.k0 + job.kn - kp0)
-        nkt = math.ceil(kpn / g.kt)
+        nkt = math.ceil(kpn / job.kt)
+        R = job.rpt
         for seg, (row0, nrows) in enumerate(job.segs):
-            for rgs in range(math.ceil(nrows / g.rpt)):
+            for rgs in range(math.ceil(nrows / R)):
                 for kt in range(nkt):
-                    kb = kp0 + kt * g.kt
-                    out.append((seg, row0 + rgs * g.rpt, min(g.rpt, nrows - rgs * g.rpt), kb, min(g.kt, kp0 + kpn - kb)))
+                    kb = kp0 + kt * job.kt
+                    out.append((seg, row0 + rgs * R, min(R, nrows - rgs * R), kb, min(job.kt, kp0 + kpn - kb)))
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+# Quantized tiles (mk_quant.h / mk_stream.h / mk_matvec.h)
+# ---------------------------------------------------------------------------------------
+def _h16(bits: int) -> float:
+    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+
+
+def _h16_bits(x: float) -> int:
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def bytes01_h2(u: int) -> int:
+    return (u & 0xFF) | ((u & 0xFF00) << 8) | 0x64006400
+
+
+def bytes23_h2(u: int) -> int:
+    return ((u >> 16) & 0xFF) | ((u >> 8) & 0xFF0000) | 0x64006400
+
+
+def q_sub(h2: int, off: float) -> int:
+    """mk_q_sub: packed fp16 subtract of 1024 + off (exact for these integers)."""
+    o = 1024.0 + off
+    lo = _h16_bits(_h16(h2) - o)
+    hi = _h16_bits(_h16(h2 >> 16) - o)
+    return lo | (hi << 16)
+
+
+def dot2(a: int, b: int, acc: float) -> float:
+    """mk_dot2 fallback semantics: two fp32 FMAs (the fdot2 instruction may round once)."""
+    acc = f32(acc + _h16(a) * _h16(b))
+    return f32(acc + _h16(a >> 16) * _h16(b >> 16))
+
+
+def q8_dot16(q: bytes, x: Sequence[int]) -> float:
+    """mk_q8_dot16: one 16-byte int8 chunk, x = 8 half2 words."""
+    acc = 0.0
+    for i in range(4):
+        u = int.from_bytes(q[4 * i:4 * i + 4], "little") ^ 0x80808080
+        acc = dot2(q_sub(bytes01_h2(u), 128.0), x[2 * i], acc)
+        acc = dot2(q_sub(bytes23_h2(u), 128.0), x[2 * i + 1], acc)
+    return acc
+
+
+def q4_dot32(q: bytes, x: Sequence[int]) -> float:
+    """mk_q4_dot32: one 16-byte int4 chunk (a whole group), x = 16 half2 words."""
+    acc = 0.0
+    for i in range(4):
+        w = int.from_bytes(q[4 * i:4 * i + 4], "little")
+        lo, hi = w & 0x0F0F0F0F, (w >> 4) & 0x0F0F0F0F
+        acc = dot2(q_sub(bytes01_h2(lo), 8.0), x[2 * i], acc)
+        acc = dot2(q_sub(bytes23_h2(lo), 8.0), x[2 * i + 1], acc)
+        acc = dot2(q_sub(bytes01_h2(hi), 8.0), x[8 + 2 * i], acc)
+        acc = dot2(q_sub(bytes23_h2(hi), 8.0), x[9 + 2 * i], acc)
+    return acc
+
+
+def halves_to_words(xs: Sequence[float]) -> List[int]:
+    """fp16 values (already representable) -> half2 words, element 2i in the low half."""
+    return [_h16_bits(xs[2 * i]) | (_h16_bits(xs[2 * i + 1]) << 16) for i in range(len(xs) // 2)]
+
+
+def quant_tile_page(qm, row0: int, nrows: int, kb: int, klen: int) -> Tuple[List[bytes], List[int]]:
+    """The LDS page image of one quantized tile, as mk_tile_load + mk_ring_commit build it:
+    (data chunks of rpt rows x dchunks, zero outside the valid rows/columns; scales rpt x 8)."""
+    fmt = qm.fmt
+    R, dch = fmt.rows_per_tile, fmt.chunks_per_tile_row
+    rb = qm.k * fmt.bits // 8
+    ng = qm.k // _qf.QGROUP
+    vch = klen * fmt.bits // 128
+    chunks, scales = [], []
+    for r in range(R):
+        for c in range(dch):
+            if r < nrows and c < vch:
+                off = (row0 + r) * rb + kb * fmt.bits // 8 + 16 * c
+                chunks.append(qm.data[off:off + 16])
+            else:
+                chunks.append(bytes(16))
+    for r in range(R):
+        for gi in range(_qf.GROUPS_PER_TILE):
+            if r < nrows and gi < klen // _qf.QGROUP:
+                scales.append(struct.unpack_from("<H", qm.scales, 2 * ((row0 + r) * ng + kb // _qf.QGROUP + gi))[0])
+            else:
+                scales.append(0)
+    return chunks, scales
+
+
+def quant_tile_rows(qm, page: Tuple[List[bytes], List[int]], act_tile: Sequence[float]) -> List[float]:
+    """mk_matvec_quant_piece for one tile: per-row sums of scale * chunk dot, act_tile =
+    the 256 activations of this k tile (zero padded)."""
+    fmt = qm.fmt
+    R, dch = fmt.rows_per_tile, fmt.chunks_per_tile_row
+    epc = _qf.QKT // dch
+    chunks, scales = page
+    words = halves_to_words(act_tile)
+    out = []
+    for r in range(R):
+        acc = 0.0
+        for c in range(dch):
+            q = chunks[r * dch + c]
+            x = words[c * epc // 2:(c + 1) * epc // 2]
+            part = q8_dot16(q, x) if fmt.bits == 8 else q4_dot32(q, x)
+            s = _h16(scales[r * _qf.GROUPS_PER_TILE + (c >> 1 if fmt.bits == 8 else c)])
+            acc += s * part
+        out.append(acc)
     return out
 
 

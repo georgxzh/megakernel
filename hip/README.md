@@ -17,7 +17,8 @@
 | `include/mk_sync.h` | Counter protocol: coherent loads, release signal, acquire fence, error records |
 | `include/mk_util.h` | LDS layout (`MkLds`), wave/block reductions for any wave size, fp16 dot products, buffer indexing |
 | `include/mk_stream.h` | Tile streams of every op, the LDS page ring, and the wait loop that keeps streaming while it spins |
-| `include/mk_matvec.h` | fp16 matrix-vector engine (activation pieces, row groups, `v_dot2_f32_f16`) and activation fills |
+| `include/mk_matvec.h` | Matrix-vector engine: fp16 path, quantized path (`mk_matvec_quant_piece`), activation fills |
+| `include/mk_quant.h` | int8 / int4 formats (GGUF Q8_0 / Q4_0 compatible): geometry, magic-number dequantization, chunk dot products, segmented reduction |
 | `include/mk_select.h` | Radix select, ordered compaction, deterministic top-K, Philox4x32-10 |
 | `include/mk_ops_attn.h` | `QKV_ROPE`, `ATTN_PARTIAL`, `ATTN_REDUCE` |
 | `include/mk_ops_mlp.h` | `O_PROJ_RESID`, `GATE_UP_SILU`, `DOWN_RESID` (store-or-add rule) |
@@ -51,7 +52,10 @@ consumed exactly the tiles its stream announced.
    - no `scratch_` instructions (register spills) in the interpreter loop; `mk_device_info`
      reports `local_size_bytes == 0`;
    - the `s_waitcnt vmcnt(N)` before each page `ds_write` leaves the other stage in flight
-     (N > 0), not `vmcnt(0)`.
+     (N > 0), not `vmcnt(0)`;
+   - the quantized path: `mk_q_sub` is one `v_pk_add_f16`/`v_pk_sub_f16` per pair, the
+     `0x6400` OR-trick is not turned into int→float conversions, and the 2-byte scale loads in
+     `mk_tile_load` are `global_load_u16` (not split or serialized).
 3. **Build info:** `mk_build_info_host` and `mk_build_info_device` agree, the device wave
    probe matches `MK_WAVE_SIZE`, `static_shared_bytes <= shared_mem_per_block`, and
    `max_active_blocks_per_cu >= 1`.
@@ -72,3 +76,8 @@ consumed exactly the tiles its stream announced.
 - **Phase 5:** the residual parity is no longer `epoch & 1`. It is `MkParams.parity`, set by
   the host and flipped on every launch, because the prefill and decode programs keep separate
   epochs (DESIGN §14). The launch check rejects `parity > 1`.
+- **Phase 6:** quantized weights (DESIGN §7a, §12a). `MkTile` is now byte-based
+  (`stride`, `row_chunks`) and carries scale information; ring stages remember how many data
+  chunks and scales they hold (`stage_data`, `stage_nsc`), so a quantized commit never
+  overwrites its own scales. `MkBuildInfo` reports `qgroup`, `qkt`, `q8_rpt` and `q4_rpt`
+  (they were reserved words; the struct size is unchanged).

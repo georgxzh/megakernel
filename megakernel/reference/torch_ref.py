@@ -24,6 +24,7 @@ import torch
 
 from ..hf.config import EMBED, FINAL_NORM, LM_HEAD, ModelConfig, layer_names, load_config
 from ..hf.safetensors import Checkpoint
+from ..quant.formats import QuantConfig
 
 _DT = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64}
 
@@ -36,6 +37,29 @@ def load_tensor(ckpt: Checkpoint, name: str, device, dtype=torch.float16) -> tor
     return t.to(device=device, dtype=dtype)
 
 
+def quant_dequant(w: torch.Tensor, fmt: str) -> torch.Tensor:
+    """Vectorized llama.cpp Q8_0 / Q4_0 reference quantizers followed by dequantization (what
+    the engine computes with for an int8 / int4 matrix). fp32 math; returns fp16."""
+    rows, k = w.shape
+    x = w.float().reshape(-1, 32)
+    if fmt == "int8":
+        d = x.abs().amax(dim=1) / 127.0
+        idd = torch.where(d != 0, 1.0 / torch.where(d != 0, d, torch.ones_like(d)), torch.zeros_like(d))
+        v = x * idd[:, None]
+        q = torch.where(v >= 0, torch.floor(v + 0.5), -torch.floor(-v + 0.5))
+        y = q * d.half().float()[:, None]
+    elif fmt == "int4":
+        idx = x.abs().argmax(dim=1)
+        mx = x.gather(1, idx[:, None])[:, 0]
+        d = mx / -8.0
+        idd = torch.where(d != 0, 1.0 / torch.where(d != 0, d, torch.ones_like(d)), torch.zeros_like(d))
+        q = torch.clamp(torch.trunc(x * idd[:, None] + 8.5), max=15)
+        y = (q - 8) * d.half().float()[:, None]
+    else:
+        raise ValueError(f"unknown format {fmt!r}")
+    return y.reshape(rows, k).half()
+
+
 @dataclass
 class StepOutput:
     logits: torch.Tensor  # [T, V] fp32
@@ -44,7 +68,10 @@ class StepOutput:
 
 
 class TorchReference:
-    def __init__(self, model_dir: str, device: str = "cpu", numerics: str = "kernel"):
+    def __init__(self, model_dir: str, device: str = "cpu", numerics: str = "kernel",
+                 quant: Optional[QuantConfig] = None):
+        """``quant``: quantize-dequantize the matrices the engine would quantize (safetensors
+        models; for a GGUF model compare against the engine's own fp16 dequantization)."""
         if numerics not in ("kernel", "hf"):
             raise ValueError("numerics must be 'kernel' or 'hf'")
         self.mc: ModelConfig = load_config(model_dir)
@@ -53,13 +80,25 @@ class TorchReference:
         m = self.mc.dims
         with Checkpoint.open(model_dir) as ck:
             ld = lambda n: load_tensor(ck, n, self.device)  # noqa: E731
+
+            def mat(name: str, kind: str) -> torch.Tensor:
+                f = quant.format_of(kind) if quant else None
+                if f is None:
+                    return ld(name)
+                return quant_dequant(load_tensor(ck, name, self.device, torch.float32), f)
+
             self.embed = ld(EMBED)
-            self.lm = self.embed if self.mc.tie_word_embeddings else ld(LM_HEAD)
+            if self.mc.tie_word_embeddings:
+                lmq = quant.format_of("lm_head") if quant else None
+                self.lm = mat(EMBED, "lm_head") if lmq else self.embed
+            else:
+                self.lm = mat(LM_HEAD, "lm_head")
             self.ln_f = ld(FINAL_NORM)
             self.layers: List[Dict[str, torch.Tensor]] = []
             for l in range(m.n_layers):
                 n = layer_names(l)
-                L = dict(q=ld(n.q), k=ld(n.k), v=ld(n.v), o=ld(n.o), gate=ld(n.gate), up=ld(n.up), down=ld(n.down),
+                L = dict(q=mat(n.q, "qkv"), k=mat(n.k, "qkv"), v=mat(n.v, "qkv"), o=mat(n.o, "o"),
+                         gate=mat(n.gate, "gate"), up=mat(n.up, "up"), down=mat(n.down, "down"),
                          ln1=ld(n.ln1), ln2=ld(n.ln2))
                 if m.qkv_bias:
                     L.update(qb=ld(n.q_bias), kb=ld(n.k_bias), vb=ld(n.v_bias))

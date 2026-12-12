@@ -86,6 +86,12 @@
 #define MK_SCHED_SAMPLE_POOL_CAP 6144
 #define MK_SCHED_ALIGN_ELEMS 8
 
+// Quantized weight formats (megakernel/quant/formats.py, DESIGN §7a / §12a)
+#define MK_SCHED_QGROUP 32
+#define MK_SCHED_QKT 256
+#define MK_SCHED_Q8_RPT 30
+#define MK_SCHED_Q4_RPT 56
+
 typedef struct MkIns { uint32_t w[MK_INSTR_WORDS]; } MkIns;
 
 #ifdef __cplusplus

@@ -61,7 +61,16 @@ class SafetensorsFile:
 
     def __init__(self, path: str):
         self.path = path
+        self._mm = None
         self._fh = open(path, "rb")
+        try:
+            self._parse()
+        except BaseException:
+            self._fh.close()  # a rejected file must not stay open
+            raise
+
+    def _parse(self):
+        path = self.path
         size = os.fstat(self._fh.fileno()).st_size
         if size < 8:
             raise SafetensorsError(f"{path}: file too small")
@@ -120,13 +129,20 @@ class Checkpoint:
     ``model.safetensors.index.json``. Duplicate names across shards are an error."""
 
     def __init__(self, paths: Sequence[str]):
-        self.files = [SafetensorsFile(p) for p in paths]
-        self._where: Dict[str, SafetensorsFile] = {}
-        for f in self.files:
-            for name in f.tensors:
-                if name in self._where:
-                    raise SafetensorsError(f"tensor {name} appears in {self._where[name].path} and {f.path}")
-                self._where[name] = f
+        self.files: List[SafetensorsFile] = []
+        try:
+            for p in paths:
+                self.files.append(SafetensorsFile(p))
+            self._where: Dict[str, SafetensorsFile] = {}
+            for f in self.files:
+                for name in f.tensors:
+                    if name in self._where:
+                        raise SafetensorsError(f"tensor {name} appears in {self._where[name].path} and {f.path}")
+                    self._where[name] = f
+        except BaseException:
+            for f in self.files:
+                f.close()
+            raise
 
     @staticmethod
     def open(path: str) -> "Checkpoint":

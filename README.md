@@ -107,6 +107,25 @@ instruction `i+1`'s counters, its pages are already filling with `i+1`'s weights
 main mechanism that hides the bubbles. The fp16 inner loop uses `v_dot2_f32_f16`
 (`__builtin_amdgcn_fdot2`).
 
+### Quantized weights
+
+| Format | Layout | Bits/weight | GGUF equivalent |
+|---|---|---|---|
+| `fp16` | row-major | 16 | F16 |
+| `int8` | groups of 32 along K, fp16 scale, `x = d·q` | 8.5 | Q8_0 (bit-exact repack) |
+| `int4` | groups of 32 along K, fp16 scale, `x = d·(q−8)`, GGUF nibble order | 4.5 | Q4_0 (bit-exact repack) |
+
+- **Per matrix**: the format is chosen per matrix (`QuantConfig`). Quant data and scales are
+  two row-major arrays.
+- **Tiles**: a quantized tile is 256 K × 30 rows (int8) or × 56 rows (int4), with its scales
+  in the same 8 KB LDS page.
+- **Dequantization** runs in registers: the fp16 magic number `0x6400 | u` = `1024 + u`, one
+  packed subtract, `v_dot2_f32_f16`, then one fp32 scale multiply per 16 or 32 weights.
+- **Quantizing on load**: safetensors checkpoints are quantized when loaded, with llama.cpp's
+  reference quantizers.
+- **GGUF**: F32/F16/BF16/Q8_0/Q4_0 GGUF files are read directly. For llama, the q/k RoPE
+  permutation is undone.
+
 ### Sampling on the GPU
 
 Each `LM_HEAD` block keeps its top `K_b` (default 16) candidates. `SAMPLE` runs a 4-pass
@@ -145,6 +164,11 @@ from megakernel.runtime import open_engine, EngineConfig, SamplingParams
 eng = open_engine("path/to/Qwen2.5-1.5B-Instruct", config=EngineConfig(max_ctx=8192))  # HipDevice(0)
 for tok in eng.generate(prompt_ids, max_new_tokens=128, sampling=SamplingParams(temperature=0.7, top_p=0.9)):
     ...
+
+# int4 weights (int8 LM head), quantized on load; or a Q4_0 GGUF file as it is
+from megakernel.quant import QuantConfig
+eng = open_engine("path/to/Llama-3.2-1B", config=EngineConfig(quant=QuantConfig.uniform("int4", lm_head="int8")))
+eng = open_engine("llama-3.2-1b-q4_0.gguf")
 ```
 
 ## Supported models
@@ -168,6 +192,7 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 | `megakernel/sim/` | interleaving explorer + timed discrete-event simulator, race/coverage checkers |
 | `megakernel/kernel_ref.py` | Python mirrors of device algorithms (Philox, radix select, SAMPLE, tile streams, page ring) |
 | `megakernel/hf/`, `megakernel/runtime/` | loader, packing, programs, ctypes binding, engine, functional emulator |
+| `megakernel/quant/` | int8/int4 formats and quantizers, GGUF reader/writer |
 | `megakernel/reference/` | pure-Python HF-convention reference (tiny models), PyTorch reference (real models, untested) |
 | `tools/` | `gen_isa_header.py`, `perf_model.py`, `simulate.py` |
 
@@ -176,7 +201,7 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 Only the Python standard library is needed (developed with CPython 3.14). Nothing here uses a GPU.
 
 ```sh
-python -m unittest discover -s tests/unit -t .        # 115 tests, ~20 s
+python -m unittest discover -s tests/unit -t .        # 142 tests, ~35 s
 MK_SLOW_TESTS=1 python -m unittest tests.unit.test_simulator
 python tools/simulate.py --model Qwen2.5-1.5B --fmt int4
 python tools/gen_isa_header.py --check
@@ -185,8 +210,11 @@ python tools/gen_isa_header.py --check
 The engine tests run the real host code against `EmuDevice`, a functional emulator of the
 kernel's instruction semantics. They compare its logits with an independent HF-convention
 reference on tiny random Qwen2/Qwen3/Llama checkpoints (relative error ~1e-3, the fp16 level).
-Fault injections (wrong RoPE permutation, constant parity, counters not reset, corrupted wait
-counts, unsupported weight formats) must all be detected.
+The same holds for int8, int4 and mixed formats, against a reference that quantizes and
+dequantizes identically, and for GGUF files. A Q8_0/Q4_0 GGUF file gives bit-identical
+logits to the same weights quantized from safetensors. Fault injections must all be
+detected: wrong RoPE permutation, constant parity, counters not reset, corrupted wait counts,
+unsupported weight formats, swapped int4 nibbles and missing scale arrays.
 
 Building and running the kernel later is described in [hip/README.md](hip/README.md) and
 [docs/SETUP_LATER.md](docs/SETUP_LATER.md).

@@ -13,7 +13,9 @@ a later GPU run needs. Phase 9 completes it with exact steps.
 | Python 3 | yes (3.14.6, 3.11.9) | tools and tests (stdlib only so far) |
 | PyTorch | not installed (not checked further) | `megakernel/reference/torch_ref.py` (real-model reference, untested) |
 | `transformers` | not installed | `torch_ref.compare_with_transformers` only (optional) |
-| numpy | optional | faster bf16→fp16 conversion in `hf/safetensors.py` (stdlib path is used without it; numpy path untested) |
+| numpy | optional | faster bf16→fp16 conversion in `hf/safetensors.py` and quantization in `quant/formats.py` (the stdlib paths are used without it; numpy paths untested). Without numpy, quantizing a 1–3B safetensors model on load takes minutes; a Q4_0/Q8_0 GGUF file repacks in seconds. |
+| llama.cpp | not installed | the benchmark baseline (Phase 8), `llama-quantize --pure` to make pure Q4_0/Q8_0 GGUF files |
+| A real GGUF file (Q4_0 / Q8_0, `--pure`) | no (no downloads) | checking the llama q/k row un-permutation against llama.cpp's converter (DESIGN §7a, verify) |
 | A real checkpoint (e.g. Qwen2.5-0.5B-Instruct safetensors) | no (no downloads) | first end-to-end run |
 | A supported Radeon GPU (gfx1100 / gfx1201) | not checked | running anything in `hip/` |
 

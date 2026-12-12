@@ -25,6 +25,7 @@ from collections import deque
 from typing import List, Optional
 
 from .. import isa
+from ..quant import formats as qf
 from ..sched import config as sc
 from .device import Device, DeviceCaps, DeviceError, Pending
 from .structs import (MK_COUNTER_STRIDE, MK_MAX_STOP, MkBuildInfo, MkDeviceInfo, MkParams, check_build_info,
@@ -53,7 +54,8 @@ def expected_constants() -> dict:
     e.update(isa_hash=isa.layout_hash(), page_bytes=sc.PAGE_BYTES, num_pages=sc.NUM_PAGES,
              act_bytes=sc.ACT_REGION_BYTES, max_rows=sc.MAX_INSTR_ROWS, k_cap=sc.LM_CANDIDATES_CAP,
              counter_stride=MK_COUNTER_STRIDE, max_stop=MK_MAX_STOP, attn_tk_max=sc.ATTN_TK_MAX,
-             block_threads=sc.BLOCK_THREADS)
+             block_threads=sc.BLOCK_THREADS, qgroup=qf.QGROUP, qkt=qf.QKT, q8_rpt=qf.INT8.rows_per_tile,
+             q4_rpt=qf.INT4.rows_per_tile)
     return e
 
 

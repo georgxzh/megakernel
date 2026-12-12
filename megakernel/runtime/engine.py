@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Sequence
 
 from ..hf.config import ModelConfig
+from ..quant.formats import QGROUP, QuantConfig
 from ..sched import CostModel, ScheduleConfig
 from ..sched.config import LM_CANDIDATES_CAP
 from .device import Device, DeviceError
@@ -70,6 +71,9 @@ class EngineConfig:
     timing: bool = False  # RECORD_TIMING on every instruction
     max_inflight: int = 2
     spin_timeout_ms: float = 2000.0
+    # Weight formats per matrix (Phase 6); None = all fp16. E.g. QuantConfig.uniform("int4", lm_head="int8"),
+    # or QuantConfig.source() to keep a GGUF file's Q8_0/Q4_0 tensors as they are.
+    quant: Optional[QuantConfig] = None
 
 
 class Engine:
@@ -85,12 +89,19 @@ class Engine:
         W = cfg.num_workers or caps.max_workers
         if W > caps.max_workers:
             raise DeviceError(f"num_workers={W} > {caps.max_workers} co-resident workgroups (DESIGN §4 O1)")
-        sched_cfg = replace(ScheduleConfig(W), **cfg.schedule)
-        cost = CostModel.default(W, gpu=cfg.gpu, ctx=min(cfg.max_ctx, 4096))
+        # The plan needs no tensor data; it decides each matrix's format, which the schedule
+        # depends on (quantized K ranges must start on a 32-element group).
+        self.plan = WeightPlan(mc, weights, quant=cfg.quant)
+        sched_over = dict(cfg.schedule)
+        if self.plan.quantized:
+            sched_over["k_align"] = max(int(sched_over.get("k_align", QGROUP)), QGROUP)
+        sched_cfg = replace(ScheduleConfig(W), **sched_over)
+        fmt = cfg.quant.dominant if cfg.quant else "fp16"
+        cost = CostModel.default(W, gpu=cfg.gpu, fmt=fmt if self.plan.quantized else "fp16",
+                                 ctx=min(cfg.max_ctx, 4096))
         self.decode, self.prefill, self.rcfg = build_programs(dims, sched_cfg, cost, cfg.policy, cfg.timing,
                                                               prefill=cfg.prefill_program)
         self.num_workers = W
-        self.plan = WeightPlan(mc, weights)
 
         # ---- device buffers ----
         D, F, d, H, G, V, L = dims.hidden, dims.intermediate, dims.head_dim, dims.n_heads, dims.n_kv_heads, \
@@ -350,16 +361,33 @@ class Engine:
         return out
 
 
-def open_engine(model_dir: str, device: Optional[Device] = None, config: Optional[EngineConfig] = None) -> Engine:
-    """Load ``config.json`` + safetensors from ``model_dir`` onto ``device`` (default: HIP device 0)."""
+def open_engine(model_path: str, device: Optional[Device] = None, config: Optional[EngineConfig] = None) -> Engine:
+    """Load a model onto ``device`` (default: HIP device 0).
+
+    ``model_path`` is a Hugging Face directory (``config.json`` + safetensors) or a ``.gguf``
+    file. For GGUF files, ``config.quant`` defaults to ``QuantConfig.source()`` (keep the
+    file's Q8_0/Q4_0 tensors as they are)."""
+    import os
+
     from ..hf.config import load_config
     from ..hf.safetensors import Checkpoint
 
-    mc = load_config(model_dir)
     if device is None:
         from .hip import HipDevice
         device = HipDevice(0)
-    ckpt = Checkpoint.open(model_dir)
+    if os.path.isfile(model_path) and model_path.lower().endswith(".gguf"):
+        from ..quant.gguf import open_gguf
+
+        mc, src = open_gguf(model_path)
+        cfg = config or EngineConfig()
+        if cfg.quant is None:
+            cfg = replace(cfg, quant=QuantConfig.source())
+        try:
+            return Engine(mc, src, device, cfg)
+        finally:
+            src.close()
+    mc = load_config(model_path)
+    ckpt = Checkpoint.open(model_path)
     try:
         return Engine(mc, ckpt, device, config)
     finally:
