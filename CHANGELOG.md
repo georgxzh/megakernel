@@ -4,6 +4,20 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-12 — Phase 5: host Python package
+- Added `megakernel/hf/` (safetensors reader/writer, dtype conversion, HF config parsing),
+  `megakernel/runtime/` (weight packing, programs, ctypes structs, `HipDevice` binding
+  (untested), `EmuDevice` functional emulator, `Engine`), `megakernel/reference/` (pure-Python
+  HF-convention reference; PyTorch reference, untested).
+- Kernel: `MkParams._pad1` → `parity` (residual slot chosen by the host, alternating across
+  prefill and decode launches); `MkBuildInfo.off_params_parity`. Prefill uses a separate
+  program without `LM_HEAD`/`SAMPLE` (resolves D10).
+- Scheduler: `build_token_graph/build_schedule(with_head=...)`; `isa.layout_hash()` moved
+  into `isa.py`. Simulator: `run_session` for multi-program sessions.
+- Tests: `test_hf_loader.py` (9), `test_runtime.py` (22); 115 total, all passing. Test
+  scratch files go to `.tmp/` inside the repo.
+- README rewritten as a technical overview; DESIGN §14 updated for the two-program session.
+
 ### 2026-12-12 — Phase 4: HIP kernels (UNTESTED ON GPU)
 - Added `hip/`: persistent interpreter `mk_megakernel`, fp16 fused instructions (QKV+RoPE,
   split attention + reduce, O-proj, gate/up+SiLU, down, LM head, sampling), counter protocol,

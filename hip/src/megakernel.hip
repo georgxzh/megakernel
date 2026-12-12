@@ -54,7 +54,8 @@ __host__ __device__ inline void mk_fill_build_info(MkBuildInfo* o) {
   o->off_params_top_k = offsetof(MkParams, top_k);
   o->off_layer_b_qkv = offsetof(MkLayer, b_qkv);
   o->off_layer_ln2 = offsetof(MkLayer, ln2);
-  for (int i = 0; i < 8; ++i) o->_reserved[i] = 0;
+  o->off_params_parity = offsetof(MkParams, parity);
+  for (int i = 0; i < 7; ++i) o->_reserved[i] = 0;
 }
 
 extern "C" __global__ void mk_query(MkBuildInfo* out, int32_t* wave_probe) {
@@ -77,7 +78,7 @@ extern "C" __global__ void __launch_bounds__(MK_BLOCK_THREADS) mk_megakernel(MkP
     // because SAMPLE transitively depends on every instruction of the token.
     const uint32_t fin = __hip_atomic_load(&p.state->finished, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     const bool bad = p.pos >= p.m.max_ctx || gridDim.x != p.num_workers || p.step + 1u >= p.ring_len ||
-                     p.epoch == 0u || blockDim.x != MK_BLOCK_THREADS;
+                     p.epoch == 0u || p.parity > 1u || blockDim.x != MK_BLOCK_THREADS;
     if (bad) mk_raise(p, MK_ERR_BAD_ARGS, 0xffffffffu, 0, p.pos, p.m.max_ctx);
     s.misc.flag[2] = (fin != 0u || bad || mk_aborted(p)) ? 1u : 0u;
   }

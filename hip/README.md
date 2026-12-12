@@ -69,3 +69,6 @@ consumed exactly the tiles its stream announced.
 - **At most 512 output rows per instruction** (`MAX_INSTR_ROWS`, the LDS result buffer).
 - **Ties at the K_cap-th logit** may be resolved differently from a global (value, index) sort
   when they straddle a block's K_b-th candidate (only exactly equal logits are affected).
+- **Phase 5:** the residual parity is no longer `epoch & 1`. It is `MkParams.parity`, set by
+  the host and flipped on every launch, because the prefill and decode programs keep separate
+  epochs (DESIGN §14). The launch check rejects `parity > 1`.

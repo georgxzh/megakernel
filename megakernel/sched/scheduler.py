@@ -179,7 +179,7 @@ POLICIES = {"nondelay": nondelay_schedule, "rank": list_schedule}
 
 def build_schedule(model: ModelSpec | ModelDims, sched_cfg: ScheduleConfig,
                    cost: Optional[CostModel] = None, seed: Optional[int] = None,
-                   policy: str = "nondelay") -> Schedule:
+                   policy: str = "nondelay", with_head: bool = True) -> Schedule:
     dims = model if isinstance(model, ModelDims) else ModelDims.from_spec(model)
     cfg = sched_cfg.resolve(dims)
     cost = cost or CostModel.default(cfg.num_workers)
@@ -187,7 +187,7 @@ def build_schedule(model: ModelSpec | ModelDims, sched_cfg: ScheduleConfig,
         raise ValueError("CostModel.num_workers must match the schedule's num_workers")
     if policy not in POLICIES:
         raise ValueError(f"unknown policy {policy!r}; choose from {sorted(POLICIES)}")
-    return POLICIES[policy](build_token_graph(dims, cfg), cost, seed)
+    return POLICIES[policy](build_token_graph(dims, cfg, with_head), cost, seed)
 
 
 # ----------------------------------------------------------------------------------------

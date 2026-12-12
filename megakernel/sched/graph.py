@@ -74,7 +74,9 @@ def qkv_blocks(dims: ModelDims, cfg: ResolvedConfig) -> List[Tuple[int, int, Qkv
     return out
 
 
-def build_token_graph(dims: ModelDims, cfg: ResolvedConfig) -> TokenGraph:
+def build_token_graph(dims: ModelDims, cfg: ResolvedConfig, with_head: bool = True) -> TokenGraph:
+    """``with_head=False`` builds the prefill program: all layers, no LM_HEAD / SAMPLE
+    (the next token is known, DESIGN §14). It has its own counter table (fewer counters)."""
     b = _Builder(dims, cfg)
     L, D, F, G = dims.n_layers, dims.hidden, dims.intermediate, dims.n_kv_heads
     d, gs = dims.head_dim, dims.group_size
@@ -176,12 +178,18 @@ def build_token_graph(dims: ModelDims, cfg: ResolvedConfig) -> TokenGraph:
                 emit_down_chunk(c)
         prev_done = c_ldone
 
-    c_lm = b.counter("LM")
-    for i, (rs, rc) in enumerate(_ranges(dims.vocab, cfg.lm_rows)):
-        b.emit(Instruction(Op.LM_HEAD, L - 1, Flag.FINAL_LAYER, (b.wait_on(prev_done),), c_lm,
-                           args=dict(row_start=rs, row_count=rc, block=i)))
-    n_lm = b.g.counters[c_lm].count
-    b.emit(Instruction(Op.SAMPLE, L - 1, Flag.NONE, (b.wait_on(c_lm),), None, args=dict(n_blocks=n_lm, block_rows=cfg.lm_rows)))
+    if with_head:
+        c_lm = b.counter("LM")
+        for i, (rs, rc) in enumerate(_ranges(dims.vocab, cfg.lm_rows)):
+            b.emit(Instruction(Op.LM_HEAD, L - 1, Flag.FINAL_LAYER, (b.wait_on(prev_done),), c_lm,
+                               args=dict(row_start=rs, row_count=rc, block=i)))
+        n_lm = b.g.counters[c_lm].count
+        b.emit(Instruction(Op.SAMPLE, L - 1, Flag.NONE, (b.wait_on(c_lm),), None,
+                           args=dict(n_blocks=n_lm, block_rows=cfg.lm_rows)))
+    else:
+        # The last layer's LDONE counter has no waiter in this program; it is still counted
+        # (harmless: counters are reset per session).
+        pass
 
     # Resolve lazy wait counts: every wait is for all increments the counter gets per token.
     for n in b.g.nodes:

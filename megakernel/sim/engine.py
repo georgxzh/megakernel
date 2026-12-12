@@ -90,6 +90,7 @@ class Machine:
         self.pc = [0] * W
         self.phase = [DONE] * W
         self.executed = 0
+        self.parity_override: Optional[int] = None  # session runs: parity set by the host
 
     # ---- token lifecycle ----
     def begin_token(self):
@@ -109,7 +110,7 @@ class Machine:
 
     @property
     def parity(self) -> int:
-        return self.epoch & 1
+        return self.epoch & 1 if self.parity_override is None else self.parity_override
 
     def all_done(self) -> bool:
         return all(p == DONE for p in self.phase)
@@ -216,86 +217,130 @@ def run_interleaved(prog: Program, tokens: int = 2, seed: int = 0, strategy: str
         raise ValueError(f"unknown strategy {strategy!r}; choose from {STRATEGIES}")
     rng = random.Random(seed)
     m = Machine(prog, check_races, check_values, start_epoch)
-    W = m.W
     steps = 0
     for _ in range(tokens):
         m.begin_token()
-        # Runnable set with O(1) random choice: list + index map.
-        runnable: List[int] = []
-        pos: Dict[int, int] = {}
-        waiters: Dict[int, List[int]] = {}
-
-        def add(w):
-            if w not in pos:
-                pos[w] = len(runnable)
-                runnable.append(w)
-
-        def remove(w):
-            i = pos.pop(w)
-            last = runnable.pop()
-            if last != w:
-                runnable[i] = last
-                pos[last] = i
-
-        absent = set(absent_workers)
-        for w in range(W):
-            if m.phase[w] != DONE and w not in absent:
-                add(w)
-        victim = rng.randrange(W) if W else 0
-        rr = 0
-        burst_w, burst_left = None, 0
-        while runnable:
-            if strategy == "random":
-                w = runnable[rng.randrange(len(runnable))]
-            elif strategy == "round_robin":
-                w = min(runnable, key=lambda x: (x - rr) % W)
-                rr = (w + 1) % W
-            elif strategy == "lowest_first":
-                w = min(runnable)
-            elif strategy == "highest_first":
-                w = max(runnable)
-            elif strategy == "starve_one":
-                others = [x for x in runnable if x != victim] if len(runnable) > 1 else runnable
-                w = others[rng.randrange(len(others))]
-            else:  # bursty: run one worker for a random number of steps
-                if burst_left <= 0 or burst_w not in pos:
-                    burst_w = runnable[rng.randrange(len(runnable))]
-                    burst_left = rng.randint(1, 64)
-                w = burst_w
-                burst_left -= 1
-            steps += 1
-            if max_steps and steps > max_steps:
-                raise DeadlockError(f"step limit {max_steps} exceeded (livelock?)")
-            ph = m.phase[w]
-            if ph == FETCH:
-                m.do_fetch(w)
-            elif ph == WAIT:
-                c = m.blocking_counter(w)
-                if c is not None:
-                    remove(w)
-                    waiters.setdefault(c, []).append(w)
-                    continue
-                m.do_acquire(w)
-            elif ph == EXEC:
-                m.do_exec(w)
-            elif ph == SIGNAL:
-                sig = m.do_signal(w)
-                if m.phase[w] == DONE:
-                    remove(w)
-                if sig is not None and sig in waiters:
-                    woken = waiters.pop(sig)
-                    for x in woken:
-                        if x in absent:
-                            continue
-                        c2 = m.blocking_counter(x)
-                        if c2 is None:
-                            add(x)
-                        else:
-                            waiters.setdefault(c2, []).append(x)
-        if not m.all_done():
-            raise DeadlockError(f"deadlock in token {m.token} (strategy={strategy}, seed={seed}):\n"
-                                + m.describe_stuck())
+        steps = _run_token(m, rng, strategy, seed, steps, max_steps, absent_workers)
     return InterleaveResult(tokens, steps, m.executed)
+
+
+def _run_token(m: "Machine", rng: random.Random, strategy: str, seed: int, steps: int,
+               max_steps: Optional[int], absent_workers: Sequence[int] = ()) -> int:
+    """Run the token begun by ``m.begin_token()`` to completion; returns the step count."""
+    W = m.W
+    # Runnable set with O(1) random choice: list + index map.
+    runnable: List[int] = []
+    pos: Dict[int, int] = {}
+    waiters: Dict[int, List[int]] = {}
+
+    def add(w):
+        if w not in pos:
+            pos[w] = len(runnable)
+            runnable.append(w)
+
+    def remove(w):
+        i = pos.pop(w)
+        last = runnable.pop()
+        if last != w:
+            runnable[i] = last
+            pos[last] = i
+
+    absent = set(absent_workers)
+    for w in range(W):
+        if m.phase[w] != DONE and w not in absent:
+            add(w)
+    victim = rng.randrange(W) if W else 0
+    rr = 0
+    burst_w, burst_left = None, 0
+    while runnable:
+        if strategy == "random":
+            w = runnable[rng.randrange(len(runnable))]
+        elif strategy == "round_robin":
+            w = min(runnable, key=lambda x: (x - rr) % W)
+            rr = (w + 1) % W
+        elif strategy == "lowest_first":
+            w = min(runnable)
+        elif strategy == "highest_first":
+            w = max(runnable)
+        elif strategy == "starve_one":
+            others = [x for x in runnable if x != victim] if len(runnable) > 1 else runnable
+            w = others[rng.randrange(len(others))]
+        else:  # bursty: run one worker for a random number of steps
+            if burst_left <= 0 or burst_w not in pos:
+                burst_w = runnable[rng.randrange(len(runnable))]
+                burst_left = rng.randint(1, 64)
+            w = burst_w
+            burst_left -= 1
+        steps += 1
+        if max_steps and steps > max_steps:
+            raise DeadlockError(f"step limit {max_steps} exceeded (livelock?)")
+        ph = m.phase[w]
+        if ph == FETCH:
+            m.do_fetch(w)
+        elif ph == WAIT:
+            c = m.blocking_counter(w)
+            if c is not None:
+                remove(w)
+                waiters.setdefault(c, []).append(w)
+                continue
+            m.do_acquire(w)
+        elif ph == EXEC:
+            m.do_exec(w)
+        elif ph == SIGNAL:
+            sig = m.do_signal(w)
+            if m.phase[w] == DONE:
+                remove(w)
+            if sig is not None and sig in waiters:
+                woken = waiters.pop(sig)
+                for x in woken:
+                    if x in absent:
+                        continue
+                    c2 = m.blocking_counter(x)
+                    if c2 is None:
+                        add(x)
+                    else:
+                        waiters.setdefault(c2, []).append(x)
+    if not m.all_done():
+        raise DeadlockError(f"deadlock in token {m.token} (strategy={strategy}, seed={seed}):\n"
+                            + m.describe_stuck())
+    return steps
+
+
+def run_session(programs: Sequence[Program], sequence: Sequence[int], seed: int = 0,
+                strategy: str = "random", check_races: bool = True, check_values: bool = True,
+                max_steps: Optional[int] = None, parities: Optional[Sequence[int]] = None) -> InterleaveResult:
+    """Run a host session that switches programs between launches (DESIGN §14): e.g. the
+    prefill program (no LM head) for prompt tokens, then the decode program.
+
+    Each program has its own counter table and epoch (counters reset at session start);
+    the residual parity alternates with every launch, whichever program it runs, exactly as
+    the host runtime sets ``MkParams.parity``. Race and value checkers are shared, so a
+    residual slice that one program forgets to zero for the other is caught.
+    ``parities`` overrides the per-launch parity (fault injection in tests).
+    """
+    if strategy not in STRATEGIES:
+        raise ValueError(f"unknown strategy {strategy!r}; choose from {STRATEGIES}")
+    rng = random.Random(seed)
+    sizes = None
+    for pr in programs:  # buffer sizes from the program with an LM head, if any
+        if pr.n_lm_blocks() or sizes is None:
+            sizes = buffer_sizes(pr.dims, pr.n_lm_blocks(), pr.attn_splits())
+    races = RaceChecker() if check_races else None
+    values = ValueChecker(sizes) if check_values else None
+    machines = []
+    for pr in programs:
+        mm = Machine(pr, check_races=False, check_values=False)
+        mm.races, mm.values = races, values
+        machines.append(mm)
+    steps = executed = 0
+    for launch, k in enumerate(sequence):
+        mm = machines[k]
+        mm.parity_override = (launch & 1) if parities is None else parities[launch]
+        mm.token = launch  # shared token numbering for the value checker
+        mm.begin_token()
+        steps = _run_token(mm, rng, strategy, seed, steps, max_steps)
+    executed = sum(mm.executed for mm in machines)
+    return InterleaveResult(len(sequence), steps, executed)
 
 
 # ----------------------------------------------------------------------------------------

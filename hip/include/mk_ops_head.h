@@ -11,7 +11,7 @@ MK_DEV void mk_op_lm_head(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, con
   const uint32_t rs = ins.w[MK_LM_HEAD_ROW_START], rc = ins.w[MK_LM_HEAD_ROW_COUNT];
   const uint32_t blk = ins.w[MK_LM_HEAD_BLOCK];
   const uint32_t Kb = p.lm_candidates;
-  const uint32_t parity = p.epoch & 1u;
+  const uint32_t parity = p.parity;  // residual slot of this token (host alternates it)
   const MkJob j = mk_make_job(p, ins);
   if (j.kind != MK_JOB_MATVEC) {
     if (threadIdx.x == 0) mk_raise(p, MK_ERR_BAD_FORMAT, ins.w[MK_W_ID], 0, p.lm_head.fmt, MK_FMT_FP16);

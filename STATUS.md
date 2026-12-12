@@ -1,6 +1,6 @@
 # STATUS
 
-**Current phase:** Phase 4 (HIP kernels) complete: written, **never compiled or run**. Next: Phase 5 (host Python package).
+**Current phase:** Phase 5 (host Python package) complete. GPU code: written, **never compiled or run**. Next: Phase 6 (quantization).
 
 ## What exists
 - `docs/DESIGN.md`: architecture (mermaid), NVIDIA→AMD terminology, persistent kernel and
@@ -30,9 +30,27 @@
 - `megakernel/kernel_ref.py`: pure-Python mirrors of the device algorithms (Philox, radix
   select, block top-K, the SAMPLE pipeline, tile streams, page ring protocol, RoPE layout,
   split attention), used by the tests.
+- Phase 5, host package (standard library only):
+  - `megakernel/hf/`: mmap safetensors reader/writer (single, sharded, directory), bf16/f32 →
+    fp16 conversion with saturation/flush counts, `config.json` parsing for qwen2/qwen3/llama
+    (incl. llama3 RoPE scaling) with explicit refusal of unsupported features.
+  - `megakernel/runtime/weights.py`: packs a checkpoint into one arena (fused QKV with
+    pair-interleaved q/k rows and bias, q/k norms, tied LM head alias, `inv_freq`).
+  - `megakernel/runtime/program.py`: decode + head-less prefill programs from one schedule.
+  - `megakernel/runtime/structs.py`: ctypes mirrors of `mk_params.h`; `hip.py`: ctypes binding
+    (`HipDevice`, **UNTESTED**); `emulator.py`: `EmuDevice`, a functional emulator of the
+    kernel's instruction semantics over host memory (reads the real MkParams/instruction bytes).
+  - `megakernel/runtime/engine.py`: the engine (session reset, prefix KV reuse, prefill,
+    decode with `max_inflight` lookahead, async token/state read-back, stop tokens, error
+    records → `MegakernelError`, logits/residual/timing read-back).
+  - `megakernel/reference/pyref.py`: independent HF-convention forward pass (tiny models);
+    `torch_ref.py`: PyTorch reference for real models (**UNTESTED**: torch not installed).
+  - Kernel change: `MkParams.parity` (was `_pad1`), flipped by the host on every launch
+    across both programs; the simulator gained `run_session` for multi-program sessions.
+- README rewritten as a technical overview.
 
 ## Tested (pure Python, run locally with `python -m unittest discover -s tests/unit -t .`)
-All 84 unit tests pass on Python 3.14.6 (~20 s). `MK_SLOW_TESTS=1` additionally runs every
+All 115 unit tests pass on Python 3.14.6 (~20 s). `MK_SLOW_TESTS=1` additionally runs every
 real model through the simulator (passes).
 - `test_perf_model.py` (14): arithmetic of the performance model, not its assumptions.
 - `test_isa.py` (9): encode/decode round trips, header layout, rejection of bad values/words.
@@ -54,6 +72,24 @@ real model through the simulator (passes).
   exactly once; the page-ring protocol never overwrites a live page (and two broken variants
   are caught); RoPE on pair-interleaved rows equals HF RoPE; split attention + merge equals
   softmax attention.
+- `test_hf_loader.py` (9): safetensors round trips for every float dtype, sharded index,
+  six malformed-file cases, the bf16→fp16 table against `struct` for 3000+ values (exact in
+  the normal range, saturation flags), conversion stats, config parsing for all 7 target
+  models (shapes reproduce `specs.py`), eos merging, llama3 RoPE, 6 unsupported configs.
+- `test_runtime.py` (22): ctypes structs vs a parse of `mk_params.h` (names, types, array
+  lengths, order) and header constants; QKV permutation/bias packing against the raw
+  tensors; arena layout; programs; `run_session` (alternating parity race-free over 3
+  strategies; per-program parity caught); **engine on `EmuDevice` vs the HF-convention
+  reference** for qwen2 (bias), qwen3 (q/k norm, `H·d ≠ D`) and llama (llama3 scaling,
+  untied head) tiny models at 1/3/4/5 workers, deterministic and multi-split attention:
+  per-token logits within 5e-3 relative error; greedy = reference argmax; sampled tokens =
+  the kernel_ref mirror; multi-turn prefix reuse; early generator close; stop tokens and
+  lookahead; context limit; error records (bad weight format, timeout naming the counter);
+  fault injections that must be caught (identity RoPE permutation, constant parity,
+  counters not reset).
+- Test findings fixed in Phase 5: a parity derived from each program's epoch is wrong with
+  two programs (found by the simulator before any engine code existed; now a separate
+  `MkParams.parity`). The emulator's strict counter check flags stale counters.
 - Test findings fixed in Phase 4: SAMPLE could return fewer than 64 tokens when blocks were
   small (now K = min(64, V), and the scheduler sizes K_b so the candidates can hold them);
   the ring model's wait semantics.
@@ -63,6 +99,13 @@ buffer reuse, accumulator zeroing) is verified in simulation. The GPU's implemen
 that protocol (fences, cache bits, atomics) is not.
 
 ## Untested
+- **`megakernel/runtime/hip.py` (`HipDevice`)**: the ctypes binding to the library has never
+  loaded a library. The engine is only tested through `EmuDevice`, which shares all host
+  code except this file. The emulator is a *functional* model: it runs instructions in
+  `instr_id` order and checks counter values, so it cannot find GPU races, memory-ordering
+  bugs or numerics of the real fp16 inner loops.
+- `megakernel/reference/torch_ref.py` (no torch here) and the numpy fast path in
+  `hf/safetensors.py`. No real checkpoint has been loaded (no downloads).
 - **All GPU code in `hip/`.** It has never been compiled: `hipcc` is not installed here
   (by the project rules). Expect compile errors first. The Python mirrors test the
   algorithms, not the HIP code itself: a transcription error between the two is not caught.
@@ -108,6 +151,10 @@ Phase 4 code, most likely to break first:
 6. **SAMPLE edge cases**: many ties at the 64th logit, or `top_p` with NaN logits.
 
 ## Phase 5 notes
-- Prefill needs a second program without `LM_HEAD`/`SAMPLE` (D10).
-- The loader must apply the q/k row permutation (pair interleave), keep weights row-major,
-  and pass `block_rows` / `lm_candidates` from the resolved schedule config.
+- Done: head-less prefill program (D10 resolved), q/k pair interleave, row-major weights,
+  `block_rows` / `lm_candidates` taken from the resolved schedule.
+- Not done: torch prefill writing K/V into the cache (only a `kv_rows` helper exists);
+  prefill is one launch per prompt token. Tokenizer and chat templates come in Phase 7.
+- New risk for the first GPU run: `HipDevice` struct/ABI mismatches are checked at load
+  (sizeof/offsetof from host and device passes), but stream/event ordering of the async
+  read-backs is untested.

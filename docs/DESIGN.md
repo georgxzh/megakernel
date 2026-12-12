@@ -639,17 +639,28 @@ See deviation D1 (§18). An **exact host-side sampling mode** copies `logits` to
 ## 14. Host loop, prefill and stop tokens
 
 ```text
-generate(prompt):
-    reset counters (one memset), epoch = 0, finished = 0
-    prefill(prompt[0 : n-1])                       # fills KV rows 0..n-2, see below
-    token_ring[0] = prompt[n-1]
-    for step in range(max_new_tokens):
-        epoch += 1
-        launch megakernel(pos = n - 1 + step, epoch, parity = epoch & 1, step)
-        enqueue async copy of token_ring[step+1] → pinned host buffer; record event
-        if lookahead launches in flight ≥ MAX_INFLIGHT: wait on the oldest event,
-            detokenize + stream it; stop if it is a stop token or state.finished
+generate(prompt):                                   # prompt = whole conversation so far
+    start = min(common_prefix(prompt, cached_tokens), n-1)    # multi-turn KV reuse
+    memset both programs' counters, resid, state; epoch[prefill] = epoch[decode] = 0
+    launch = 0; token_ring[start:n] = prompt[start:n]          # step == pos throughout
+    for pos in start .. n-2:                       # prefill: fills KV rows, no LM head
+        epoch[prefill] += 1
+        launch prefill program(pos, epoch[prefill], parity = launch & 1); launch += 1
+    for pos in n-1 .. :                            # decode
+        epoch[decode] += 1
+        launch decode program(pos, epoch[decode], parity = launch & 1); launch += 1
+        enqueue async copy of token_ring[pos+1] and MkState → pinned slot; record event
+        if launches in flight ≥ MAX_INFLIGHT: wait on the oldest event, check the error
+            record, yield the token; stop on a stop token, state.finished or max_ctx
 ```
+
+- **Two programs, one parity sequence (Phase 5).** The decode program is the full graph;
+  the prefill program is the same schedule without `LM_HEAD`/`SAMPLE`. Each has its own
+  counter table and epoch. The residual **parity is a separate `MkParams.parity` field** that
+  the host flips on every launch, whichever program runs: a parity derived from each
+  program's own epoch would let two consecutive launches use the same residual slot, which
+  the simulator's `run_session` catches as a stale-sum coverage error
+  (`tests/unit/test_runtime.py::TestSessionProtocol`).
 
 - **One launch per token** leaves one launch gap per token instead of several hundred. The
   host queues up to `MAX_INFLIGHT` (default 2) launches ahead, so the GPU never waits for
@@ -657,11 +668,12 @@ generate(prompt):
 - **Stop tokens:** `SAMPLE` sets `finished`. Launches queued after it see `finished` at the
   start and return at once (every worker exits uniformly, so no spin-wait is left orphaned).
   Their counters then lag the epoch, which is why `generate()` resets counters at the start.
-- **Prefill.** The megakernel is a decode (one-token) engine. v1 offers two prefill paths:
-  `prefill="megakernel"` (default) runs the prompt through the decode kernel one token at a
-  time, with sampling skipped: simple, no extra dependencies, same numerics. `prefill="torch"`
-  runs the PyTorch reference batched over the prompt and writes K/V straight into the
-  kernel's cache layout. A dedicated prefill path (batched GEMMs) is on the roadmap.
+- **Prefill.** The megakernel is a decode (one-token) engine. Prefill runs the head-less
+  program one token at a time: simple, no extra dependencies, same numerics as decode
+  (`EngineConfig(prefill_program=False)` uses the decode program with `sample_mode = SKIP`
+  instead). A torch prefill that writes K/V straight into the cache layout
+  (`reference/torch_ref.py::kv_rows`) is not wired up yet; batched-GEMM prefill is on the
+  roadmap.
 - **Roadmap: in-kernel token loop.** Keep the kernel running across tokens with a grid-wide
   barrier between them, which removes even the per-token launch gap.
 
@@ -725,7 +737,7 @@ design assumes `H·d = D`.
 | D7 | Weights stay row-major (no pre-tiling); gate and up are separate matrices | Each tile row is 512 B contiguous, as coalesced as pre-tiled storage, and the file layout does not depend on the kernel build (§7). |
 | D8 | ≤ 512 output rows per instruction | LDS result buffer. More, smaller LM-head blocks for 150k vocabularies (297 blocks). Simulated effect: within ±2% efficiency (docs/SIMULATOR.md). |
 | D9 | Ties at the `K_cap`-th logit | May resolve differently from a global (value, index) sort when exactly equal logits straddle a block's `K_b` boundary. |
-| D10 | Prefill (`sample_mode = SKIP`) still runs `LM_HEAD` | Wasted bandwidth per prompt token. Phase 5 builds a second program without `LM_HEAD`/`SAMPLE` for prefill. |
+| D10 | ~~Prefill still runs `LM_HEAD`~~ **Resolved in Phase 5** | Prefill uses a second program without `LM_HEAD`/`SAMPLE`. Prefill is still one launch per prompt token. |
 | D11 | RMSNorm output and SiLU(gate)·up are rounded to fp16 before the next matvec | Same as HF fp16 inference; differs from an fp32 reference by fp16 rounding only. |
 
 **Top risks, also carried in STATUS.md:**

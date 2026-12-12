@@ -17,7 +17,7 @@ MK_DEV void mk_op_qkv_rope(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, co
   const uint32_t rs = ins.w[MK_QKV_ROPE_ROW_START], rc = ins.w[MK_QKV_ROPE_ROW_COUNT];
   const uint32_t fh = ins.w[MK_QKV_ROPE_HEAD], kind = ins.w[MK_QKV_ROPE_KIND];
   const uint32_t D = p.m.hidden, d = p.m.head_dim, H = p.m.n_heads, G = p.m.n_kv_heads;
-  const uint32_t parity = p.epoch & 1u;
+  const uint32_t parity = p.parity;  // residual slot of this token (host alternates it)
   const MkLayer& L = p.layers[l];
   const MkJob j = mk_make_job(p, ins);
   if (j.kind != MK_JOB_MATVEC) {

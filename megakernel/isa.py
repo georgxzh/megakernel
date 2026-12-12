@@ -193,3 +193,14 @@ def decode_queues(offsets: Sequence[int], words: Sequence[int]) -> List[List[Ins
 def words_to_bytes(words: Sequence[int]) -> bytes:
     import struct
     return struct.pack(f"<{len(words)}I", *words)
+
+
+def layout_hash() -> int:
+    """32-bit hash of everything that defines the binary interface of instructions. Emitted as
+    ``MK_ISA_HASH`` by tools/gen_isa_header.py; the runtime compares it with the loaded library."""
+    import hashlib
+    parts = [f"words={INSTR_WORDS}", f"argw0={ARG_WORD0}", f"noctr={NO_COUNTER}"]
+    parts += [f"op:{o.name}={int(o)}" for o in Op]
+    parts += [f"flag:{f.name}={int(f)}" for f in Flag if f.name and f != Flag.NONE]
+    parts += [f"args:{o.name}=" + ",".join(ARG_LAYOUT[o]) for o in Op]
+    return int(hashlib.sha256("|".join(parts).encode()).hexdigest()[:8], 16)

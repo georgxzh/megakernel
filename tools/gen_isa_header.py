@@ -26,11 +26,7 @@ HEADER = os.path.join(ROOT, "hip", "include", "mk_isa.h")
 
 def layout_hash() -> int:
     """32-bit hash of everything that defines the binary interface of instructions."""
-    parts = [f"words={isa.INSTR_WORDS}", f"argw0={isa.ARG_WORD0}", f"noctr={isa.NO_COUNTER}"]
-    parts += [f"op:{o.name}={int(o)}" for o in isa.Op]
-    parts += [f"flag:{f.name}={int(f)}" for f in isa.Flag if f.name and f != isa.Flag.NONE]
-    parts += [f"args:{o.name}=" + ",".join(isa.ARG_LAYOUT[o]) for o in isa.Op]
-    return int(hashlib.sha256("|".join(parts).encode()).hexdigest()[:8], 16)
+    return isa.layout_hash()
 
 
 def render() -> str:

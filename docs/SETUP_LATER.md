@@ -11,8 +11,18 @@ a later GPU run needs. Phase 9 completes it with exact steps.
 | `make` | no | `hip/Makefile` (alternatively use CMake) |
 | `cmake` | yes (`C:\Program Files\CMake`) | `hip/CMakeLists.txt` |
 | Python 3 | yes (3.14.6, 3.11.9) | tools and tests (stdlib only so far) |
-| PyTorch, `safetensors` | not checked | reference comparisons (Phases 5, 8) |
+| PyTorch | not installed (not checked further) | `megakernel/reference/torch_ref.py` (real-model reference, untested) |
+| `transformers` | not installed | `torch_ref.compare_with_transformers` only (optional) |
+| numpy | optional | faster bf16→fp16 conversion in `hf/safetensors.py` (stdlib path is used without it; numpy path untested) |
+| A real checkpoint (e.g. Qwen2.5-0.5B-Instruct safetensors) | no (no downloads) | first end-to-end run |
 | A supported Radeon GPU (gfx1100 / gfx1201) | not checked | running anything in `hip/` |
+
+## Library location
+
+`megakernel.runtime.hip.find_library()` looks for `$MEGAKERNEL_LIB`, else
+`hip/build/libmegakernel.so` (Linux) or `hip/build/megakernel.dll` (Windows HIP SDK). Point
+`MEGAKERNEL_LIB` at the built library if it lives elsewhere (set it in your own shell; this
+project never changes environment variables).
 
 ## First GPU bring-up (order matters)
 

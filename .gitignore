@@ -50,3 +50,6 @@ Thumbs.db
 # Local secrets
 .env
 .env.*
+
+# Scratch space for tests (kept inside the project folder)
+.tmp/

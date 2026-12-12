@@ -117,13 +117,14 @@ typedef struct MkParams {
   uint64_t seed;
   // ---- per launch ----
   uint32_t pos;       // position of the token being processed
-  uint32_t epoch;     // 1, 2, 3, ... (counters wait for epoch * count)
+  uint32_t epoch;     // 1, 2, 3, ... per program (counters wait for epoch * count)
   uint32_t step;      // reads token_ring[step], SAMPLE writes token_ring[step + 1]
   uint32_t sample_mode;
   float temperature;
   float top_p;
   uint32_t top_k;     // 0 or > K_CAP means K_CAP
-  uint32_t _pad1;
+  uint32_t parity;    // 0/1: residual slot; alternates every launch of a session, across both
+                      // programs (decode and prefill have separate counters and epochs)
 } MkParams;
 
 // Build information reported by mk_query() so the host can verify the binary it loaded.
@@ -134,7 +135,8 @@ typedef struct MkBuildInfo {
   uint32_t sizeof_params, sizeof_layer, sizeof_matrix, sizeof_model, sizeof_state, sizeof_cand;
   uint32_t off_params_m, off_params_pos, off_params_stop_ids, off_params_seed, off_params_top_k;
   uint32_t off_layer_b_qkv, off_layer_ln2;
-  uint32_t _reserved[8];
+  uint32_t off_params_parity;
+  uint32_t _reserved[7];
 } MkBuildInfo;
 
 typedef struct MkDeviceInfo {

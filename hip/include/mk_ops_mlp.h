@@ -24,7 +24,7 @@ MK_DEV void mk_op_o_proj(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, cons
   const uint32_t l = mk_ins_layer(ins), flags = mk_ins_flags(ins);
   const uint32_t rs = ins.w[MK_O_PROJ_RESID_ROW_START], rc = ins.w[MK_O_PROJ_RESID_ROW_COUNT];
   const uint32_t ks = ins.w[MK_O_PROJ_RESID_K_START], kc = ins.w[MK_O_PROJ_RESID_K_COUNT];
-  const uint32_t parity = p.epoch & 1u;
+  const uint32_t parity = p.parity;  // residual slot of this token (host alternates it)
   const MkJob j = mk_make_job(p, ins);
   if (j.kind != MK_JOB_MATVEC) {
     if (threadIdx.x == 0) mk_raise(p, MK_ERR_BAD_FORMAT, ins.w[MK_W_ID], 0, p.layers[l].o.fmt, MK_FMT_FP16);
@@ -42,7 +42,7 @@ MK_DEV void mk_op_o_proj(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, cons
 MK_DEV void mk_op_gate_up(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, const MkIns& ins) {
   const uint32_t l = mk_ins_layer(ins);
   const uint32_t rs = ins.w[MK_GATE_UP_SILU_ROW_START], rc = ins.w[MK_GATE_UP_SILU_ROW_COUNT];
-  const uint32_t parity = p.epoch & 1u;
+  const uint32_t parity = p.parity;  // residual slot of this token (host alternates it)
   const MkLayer& L = p.layers[l];
   const MkJob j = mk_make_job(p, ins);
   if (j.kind != MK_JOB_MATVEC) {
@@ -64,7 +64,7 @@ MK_DEV void mk_op_down(MkLds& s, MkRing& r, MkRegs& g, const MkParams& p, const 
   const uint32_t l = mk_ins_layer(ins), flags = mk_ins_flags(ins);
   const uint32_t rs = ins.w[MK_DOWN_RESID_ROW_START], rc = ins.w[MK_DOWN_RESID_ROW_COUNT];
   const uint32_t ks = ins.w[MK_DOWN_RESID_K_START], kc = ins.w[MK_DOWN_RESID_K_COUNT];
-  const uint32_t parity = p.epoch & 1u;
+  const uint32_t parity = p.parity;  // residual slot of this token (host alternates it)
   const MkJob j = mk_make_job(p, ins);
   if (j.kind != MK_JOB_MATVEC) {
     if (threadIdx.x == 0) mk_raise(p, MK_ERR_BAD_FORMAT, ins.w[MK_W_ID], 0, p.layers[l].down.fmt, MK_FMT_FP16);
