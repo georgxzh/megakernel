@@ -240,9 +240,11 @@ The user-facing list "6 · Final RMSNorm + LM head → logits → on-GPU samplin
   as soon as that head's attention is reduced. `DOWN_RESID` is split along the intermediate
   dimension, so it can start when the matching `GATE_UP_SILU` blocks are done. Partials are
   added with fp32 `atomicAdd` into the residual accumulator. Floating-point atomics make the
-  summation order non-deterministic. `deterministic=True` in the scheduler sets split-K to 1
-  and uses plain read-modify-write stores, which are safe because each row then has exactly
-  one writer.
+  summation order non-deterministic. `deterministic=True` in the scheduler sets split-K to 1.
+- **Store-or-add rule (kernel and simulator agree on it):** a partial with `FIRST_K_CHUNK`
+  whose `[k_start, k_start + k_count)` covers the *whole* K range is the sole writer of its
+  rows. It **stores** `base + sum`. Every other partial **atomically adds**, and the
+  `FIRST_K_CHUNK` one also adds the residual base.
 
 ## 6. Instruction format
 
@@ -499,11 +501,14 @@ the instruction lists that are reused for every token.
    later from timeline measurements.
 2. **Global topological rank.** Each instruction gets a rank in a fixed topological order:
    stage by stage, layer by layer.
-3. **List scheduling.** Walk instructions in rank order and give each to the worker on which it
-   would *finish earliest*, given that worker's queue end time and the estimated finish times
-   of its dependencies. Workers sit idle during a barrier anyway, so this naturally spreads
-   each stage across all workers.
-4. **Emit** per-worker lists in rank order, append `END`, and encode them with `isa.py`.
+3. **Non-delay list scheduling** (default, `nondelay_schedule`). Take the earliest-free
+   worker. Among instructions whose producers are all assigned (so their ready time is
+   estimable), pick the lowest-rank one that is ready by then; if none is, pick the one
+   that becomes ready first. Assignment accounts for prefetch-during-wait. Instructions are
+   **renumbered in assignment order**, which is itself a topological order, so the theorem
+   below still applies. An earlier policy (`rank`: strict rank order to the earliest-free
+   worker) lost 35% of bandwidth in the simulator. See [SIMULATOR.md](SIMULATOR.md).
+4. **Emit** per-worker lists in id order, append `END`, and encode them with `isa.py`.
 
 **Deadlock-freedom theorem.** *If every worker's list is sorted by one global topological
 order, and all workers are co-resident, the program cannot deadlock.*
@@ -558,7 +563,9 @@ checks they fit, and the host checks `MK_LDS_BYTES` against the device query (§
   is the register staging depth. The compiler places `s_waitcnt vmcnt` just before the
   `ds_write`, so loads stay in flight during compute.
 - The activation region is **not** prefetched. It is loaded after the wait, through coherent
-  loads (§8).
+  loads (§8). If an instruction's input range is longer than the region (for example a
+  deterministic-mode down-projection over all of `F`), the op walks it through the region
+  in `ACT_FP16_CAPACITY`-sized pieces, accumulating in registers.
 - `SAMPLE` reuses the page ring for its candidate pool. It is always followed by `END`, so no
   tiles of a following instruction are in flight.
 
