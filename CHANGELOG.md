@@ -4,6 +4,22 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-12 — Phase 8: GPU test ladder, diagnostics, benchmark and timeline tools (not run on GPU)
+- Added `megakernel/diag.py`: teacher-forced, layer-by-layer comparison of two engines that
+  names the first divergent position / layer / stage (k, v, mid, out, logits).
+- Added the bring-up ladder: `tests/gpu/ladder.py` (9 steps, from library load to a real
+  model), `tests/gpu/test_gpu_ladder.py` (`MK_GPU_TESTS=1`, or `MK_LADDER_DUT=emu`) and
+  `tools/gpu_ladder.py`.
+- Added `megakernel/timeline.py` and `tools/timeline.py`: RECORD_TIMING capture, JSON dump,
+  analysis, and a Chrome/Perfetto trace in the simulator's format.
+- Added `megakernel/bench.py` and `tools/bench.py`: TTFT, decode tok/s, inter-token latency
+  percentiles; a `llama-bench` runner and parser; a labeled theoretical estimate; JSON and
+  markdown output.
+- Emulator: synthetic RECORD_TIMING stamps (`SYNTH_TICKS`). The engine clears the timing
+  buffer per session. `sim/report.py` takes a label and a trace source.
+- Tests: `test_tools.py` (18). 204 unit tests pass.
+- docs/BENCHMARK.md; DESIGN §16; SETUP_LATER bring-up order; README tools section.
+
 ### 2026-12-12 — Phase 7: text layer, long context, CLI, OpenAI server
 - Added `megakernel/text/`:
   - `tokenizer.py`: byte-level BPE from `tokenizer.json` or GGUF metadata; Oniguruma

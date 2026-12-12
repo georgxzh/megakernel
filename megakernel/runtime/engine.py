@@ -201,6 +201,8 @@ class Engine:
             self._epoch[name] = 0
         self.dev.memset(self.buf["resid"], 0, self.sizes["resid"])
         self.dev.memset(self.buf["state"], 0, self.sizes["state"])
+        if "timing" in self.buf:  # entries an instruction never reaches stay 0 (= missing)
+            self.dev.memset(self.buf["timing"], 0, self.sizes["timing"])
         self._launch_index = 0
 
     def _params(self, program: str, pos: int, mode: int, sp: Optional[SamplingParams], seed: int,

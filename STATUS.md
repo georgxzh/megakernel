@@ -1,6 +1,6 @@
 # STATUS
 
-**Current phase:** Phase 7 (text layer, long context, CLI, OpenAI server) complete. GPU code: written, **never compiled or run**. Next: Phase 8 (GPU test ladder, benchmark script vs llama.cpp, timeline tool; written, not run).
+**Current phase:** Phase 8 (GPU test ladder, divergence diagnostics, benchmark script vs llama.cpp, timeline tool) complete: written, and tested only with the emulator in place of the GPU. GPU code: written, **never compiled or run**. Next: Phase 9 (SETUP_LATER, README, MIT license, final top risks).
 
 ## What exists
 - `docs/DESIGN.md`: architecture (mermaid), NVIDIA→AMD terminology, persistent kernel and
@@ -72,8 +72,23 @@
   - `megakernel/cli.py`: `python -m megakernel info|tokenize|generate|chat|serve`.
   - RoPE `linear` and `yarn` scaling (HF config and GGUF metadata).
 
+- Phase 8, bring-up and measurement tools (pure Python; docs/BENCHMARK.md):
+  - `megakernel/diag.py`: teacher-forced comparison of two engines (K/V rows, per-layer
+    residual halves, logits); names the first divergent position / layer / stage.
+  - `tests/gpu/ladder.py`, `tests/gpu/test_gpu_ladder.py`, `tools/gpu_ladder.py`: 9-step
+    bring-up ladder (library, smoke, one layer, tiny models × formats, worker counts,
+    timeout path, determinism, position 9000, real model vs PyTorch). Opt-in on a GPU
+    (`MK_GPU_TESTS=1`).
+  - `megakernel/timeline.py`, `tools/timeline.py`: RECORD_TIMING capture → JSON dump →
+    analysis (makespan, gaps, busy/wait/tail, per op/layer/worker) → Perfetto trace.
+  - `megakernel/bench.py`, `tools/bench.py`: TTFT, decode tok/s and ITL percentiles;
+    `llama-bench` runner and JSON parser; labeled theoretical estimate; JSON + markdown.
+  - Emulator: synthetic RECORD_TIMING stamps (`SYNTH_TICKS`, 100 MHz, 5 µs launch gap).
+
 ## Tested (pure Python, run locally with `python -m unittest discover -s tests/unit -t .`)
-All 186 unit tests pass on Python 3.14.6 (~90 s); 1 more (real socket) is opt-in. `MK_SLOW_TESTS=1` additionally runs every
+All 204 unit tests pass on Python 3.14.6 (~60 s); 1 more (real socket) is opt-in, and the
+9 GPU-ladder tests in `tests/gpu/` skip unless `MK_GPU_TESTS=1` or `MK_LADDER_DUT=emu` (all
+pass with the emulator as the DUT). `MK_SLOW_TESTS=1` additionally runs every
 real model through the simulator (passes).
 - `test_perf_model.py` (14): arithmetic of the performance model, not its assumptions.
 - `test_isa.py` (9): encode/decode round trips, header layout, rejection of bad values/words.
@@ -155,6 +170,18 @@ real model through the simulator (passes).
   small (now K = min(64, V), and the scheduler sizes K_b so the candidates can hold them);
   the ring model's wait semantics.
 
+- `test_tools.py` (18), Phase 8 tools on the emulator:
+  - diag: two schedules agree; a corrupted `ln1` / `o` / `down` / `ln_f` weight is localized
+    to the right layer and stage.
+  - ladder: every step passes with the emulator as the DUT; a device that corrupts its
+    logits fails at `smoke`; the CLI.
+  - timeline: capture shape; each ready time is after its producers' done times; shares sum
+    to 1; JSON round trip; missing and out-of-order stamps are counted; the trace structure;
+    the CLI.
+  - bench: fake-clock statistics, the llama-bench command line and JSON parsing, a fake
+    llama-bench run as a subprocess, the markdown report, the labeled estimate, and the CLI
+    with `--timeline`.
+
 What "tested" means here: the *protocol* (instruction lists, counters, ordering,
 buffer reuse, accumulator zeroing) is verified in simulation. The GPU's implementation of
 that protocol (fences, cache bits, atomics) is not.
@@ -185,6 +212,12 @@ that protocol (fences, cache bits, atomics) is not.
   algorithms, not the HIP code itself: a transcription error between the two is not caught.
 - Not mirrored in Python at all: the matvec inner loop and its fp16 dot products, the
   coherent-load / fence / atomic implementation, LDS bank behaviour, the host C API.
+- Phase 8 tools on hardware:
+  - `HipDevice` has never run a ladder step.
+  - The timeline has never read a real `wall_clock64` (shared-clock assumption, verify).
+  - `tools/bench.py` has never timed a GPU or run a real `llama-bench`; the JSON field
+    names are as remembered (verify).
+  - The ladder's tolerances (2e-2 relative) are guesses for fp16 GPU vs emulator.
 - The cost model behind the simulator's timings (fixed ns per instruction, signal latency,
   per-worker bandwidth) is guessed. Simulated efficiencies are not measurements.
 - The perf model's overhead parameters (gap µs, barrier µs, ...) are guesses. The GPU
@@ -223,6 +256,15 @@ Phase 4 code, most likely to break first:
 5. **Wave64 build** (`MK_WAVE64`): written for both widths, but only the wave32 path is
    the default; reductions and ballots differ.
 6. **SAMPLE edge cases**: many ties at the 64th logit, or `top_p` with NaN logits.
+
+## Phase 8 notes
+- Done: divergence diagnostics, GPU ladder (emulator-checkable), timeline capture/analysis/
+  trace with synthetic emulator stamps, benchmark harness vs `llama-bench`, docs/BENCHMARK.md.
+- Not done:
+  - `--compare-sim` (overlaying a simulated schedule on a measured timeline); the trace
+    formats already match, so both open side by side in Perfetto;
+  - an ASCII timeline view.
+- First GPU session: run `tools/gpu_ladder.py` before anything else (docs/SETUP_LATER.md).
 
 ## Phase 7 notes
 - Done: tokenizer, chat formats, text generation, CLI, OpenAI server, YaRN / linear RoPE,

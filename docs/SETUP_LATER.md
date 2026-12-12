@@ -47,5 +47,16 @@ project never changes environment variables).
 1. `python tools/gen_isa_header.py --check`
 2. Build `hip/` (see hip/README.md) and go through its ISA inspection checklist.
 3. `mk_build_info_host` vs `mk_build_info_device`, `mk_device_info` (LDS, occupancy, CU count).
-4. Single-op tests against the PyTorch reference, then one layer, then a full token
-   (Phase 8 tests).
+4. `python tools/gpu_ladder.py` (docs/BENCHMARK.md): library → one launch → one layer →
+   tiny models (fp16/int8/int4) → worker counts → timeout path → determinism → position
+   9000 → real model (`MK_MODEL`, needs PyTorch). It stops at the first failing step and
+   names the first divergent position / layer / stage. The same steps as unit tests:
+   `MK_GPU_TESTS=1 python -m unittest tests.gpu.test_gpu_ladder`.
+5. `python tools/timeline.py capture MODEL --out tl/` and check that the trace looks sane
+   (no `bad_order` entries; if there are many, `wall_clock64` is not a shared clock).
+6. Benchmark: `python tools/bench.py MODEL.gguf --llama-bench PATH ...` needs a llama.cpp
+   build with ROCm/HIP (`llama-bench`) and a GGUF of the same model (Q4_0 / Q8_0 / F16).
+   Neither is installed or downloaded by this project. Check that `llama-bench` supports
+   `-d` (depth) and `-o json` with fields `n_prompt n_gen n_depth avg_ts stddev_ts`.
+7. Real-socket server test: `MK_SOCKET_TESTS=1 python -m unittest tests.unit.test_serving`
+   (binds 127.0.0.1; may trigger a Windows Firewall prompt).

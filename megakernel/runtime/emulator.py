@@ -52,6 +52,11 @@ class _Abort(Exception):
     pass
 
 
+# fixed synthetic durations (ticks) for the fake RECORD_TIMING clock; NOT a cost model
+SYNTH_TICKS = {Op.NOP: 1, Op.QKV_ROPE: 30, Op.ATTN_PARTIAL: 20, Op.ATTN_REDUCE: 10, Op.O_PROJ_RESID: 30,
+               Op.GATE_UP_SILU: 40, Op.DOWN_RESID: 30, Op.LM_HEAD: 40, Op.SAMPLE: 20}
+
+
 class EmuDevice(Device):
     def __init__(self, max_workers: int = 8, wave_size: int = 32, wall_clock_khz: int = 100_000,
                  strict: bool = True):
@@ -62,6 +67,12 @@ class EmuDevice(Device):
         self._next = 0x1000_0000
         self.launches = 0
         self.executed: Dict[str, int] = {}
+        # Synthetic wall clock for RECORD_TIMING (ticks at wall_clock_khz). The emulator
+        # executes in instr_id order, then assigns each instruction fetch/ready/done times
+        # from fixed per-op durations and its waits: a *fake* timeline with the real data
+        # layout, so the timeline tools can be tested. Not a performance model.
+        self.clock = 1_000_000
+        self.launch_gap_ticks = 500
 
     # ---- memory ----
     def caps(self) -> DeviceCaps:
@@ -240,7 +251,7 @@ class _Launch:
             if fin or abort:
                 return
             offs = d.rd("I", p.queue_offset, self.W + 1)
-            program: List[Tuple[Instruction, int]] = []
+            program: List[Tuple[Instruction, int, int]] = []
             for w in range(self.W):
                 for i in range(offs[w], offs[w + 1]):
                     words = d.rd("I", p.instructions + 4 * INSTR_WORDS * i, INSTR_WORDS)
@@ -251,18 +262,35 @@ class _Launch:
                         self.raise_(MK_ERR_BAD_OPCODE, words[6], 0, words[0] & 0xFF, 0)
                     if ins.op == Op.END:
                         break
-                    program.append((ins, w))
+                    program.append((ins, w, i - offs[w]))
             program.sort(key=lambda t: t[0].instr_id)
-            for ins, w in program:
+            t0 = d.clock + d.launch_gap_ticks
+            tw = [t0] * self.W  # synthetic per-worker clocks
+            sig_times: Dict[int, List[int]] = {}
+            t_end = t0
+            for ins, w, qpos in program:
                 self.worker = w
                 self.wait(ins)
                 self.execute(ins)
+                fetch = tw[w]
+                ready = fetch
+                for c, cnt in ins.waits:
+                    ts = sorted(sig_times.get(c, ()))
+                    if cnt and len(ts) >= cnt:
+                        ready = max(ready, ts[cnt - 1])
+                done = ready + SYNTH_TICKS.get(ins.op, 10)
+                tw[w] = done
+                t_end = max(t_end, done)
+                if p.timing and (ins.flags & Flag.RECORD_TIMING) and qpos < p.timing_max_instr:
+                    d.wr("Q", p.timing + 8 * 3 * (w * p.timing_max_instr + qpos), [fetch, ready, done])
                 if ins.signal is not None:
                     if ins.signal >= p.n_counters:
                         self.raise_(MK_ERR_BAD_ARGS, ins.instr_id, ins.signal, ins.signal, p.n_counters)
                     a = self.counter(ins.signal)
                     d.wr("I", a, [(d.rd("I", a, 1)[0] + 1) & U32])
+                    sig_times.setdefault(ins.signal, []).append(done)
                 d.executed[ins.op.name] = d.executed.get(ins.op.name, 0) + 1
+            d.clock = t_end
         except _Abort:
             return
 

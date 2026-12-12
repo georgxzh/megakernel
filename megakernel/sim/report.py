@@ -10,7 +10,10 @@ from typing import Dict, List
 from .engine import TimedResult
 
 
-def summary(res: TimedResult, top: int = 0) -> str:
+SIM_LABEL = "SIMULATED (fake work from the cost model; not a measurement)"
+
+
+def summary(res: TimedResult, top: int = 0, label: str = SIM_LABEL) -> str:
     """Human-readable report: makespan, bandwidth efficiency, idle time per worker."""
     pw = res.per_worker()
     span = res.makespan_ns
@@ -20,7 +23,7 @@ def summary(res: TimedResult, top: int = 0) -> str:
     tail = [o["tail"] for o in pw]
     util = [o["util"] for o in pw]
     lines = [
-        "SIMULATED (fake work from the cost model; not a measurement)",
+        label,
         f"workers: {res.num_workers}   instructions: {len(res.records)}",
         f"makespan: {span / 1e3:,.1f} us   bandwidth-only ideal: {ideal / 1e3:,.1f} us   "
         f"efficiency: {ideal / span * 100 if span else 0:.1f}%",
@@ -65,7 +68,7 @@ def per_worker_table(res: TimedResult) -> str:
     return "\n".join(lines)
 
 
-def chrome_trace(res: TimedResult) -> str:
+def chrome_trace(res: TimedResult, source: str = "megakernel simulator (fake work)") -> str:
     """Chrome / Perfetto trace JSON (open in chrome://tracing or ui.perfetto.dev).
 
     Each worker is a thread. Waits and executions are separate slices. The same format is
@@ -80,4 +83,4 @@ def chrome_trace(res: TimedResult) -> str:
         ev.append(dict(name=r.op, cat="exec", ph="X", pid=0, tid=r.worker, ts=r.t_ready / 1e3,
                        dur=(r.t_done - r.t_ready) / 1e3, args=dict(instr=r.instr_id, layer=r.layer)))
     return json.dumps({"traceEvents": ev, "displayTimeUnit": "ns",
-                       "otherData": {"source": "megakernel simulator (fake work)"}})
+                       "otherData": {"source": source}})

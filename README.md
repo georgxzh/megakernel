@@ -222,14 +222,16 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 | `megakernel/quant/` | int8/int4 formats and quantizers, GGUF reader/writer |
 | `megakernel/text/`, `megakernel/server.py`, `megakernel/cli.py` | tokenizer, chat formats, text generation, OpenAI-compatible server, CLI |
 | `megakernel/reference/` | pure-Python HF-convention reference (tiny models), PyTorch reference (real models, untested) |
-| `tools/` | `gen_isa_header.py`, `perf_model.py`, `simulate.py` |
+| `megakernel/diag.py`, `megakernel/timeline.py`, `megakernel/bench.py` | GPU-vs-emulator divergence localization, RECORD_TIMING timelines, benchmark harness |
+| `tests/gpu/` | bring-up ladder (opt-in; runs against the emulator in the unit tests) |
+| `tools/` | `gen_isa_header.py`, `perf_model.py`, `simulate.py`, `gpu_ladder.py`, `timeline.py`, `bench.py` |
 
 ## Running what can run today
 
 Only the Python standard library is needed (developed with CPython 3.14). Nothing here uses a GPU.
 
 ```sh
-python -m unittest discover -s tests/unit -t .        # 187 tests, ~90 s
+python -m unittest discover -s tests/unit -t .        # 205 tests, ~60 s
 MK_SLOW_TESTS=1 python -m unittest tests.unit.test_simulator
 python tools/simulate.py --model Qwen2.5-1.5B --fmt int4
 python tools/gen_isa_header.py --check
@@ -247,6 +249,18 @@ unsupported weight formats, swapped int4 nibbles and missing scale arrays.
 The text stack is tested on the same emulator, with tiny trained BPE tokenizers: the
 tokenizer, chat formats, stop strings, streaming, the OpenAI request handler and the CLI.
 At position 9000, the engine's decode with an injected KV cache matches the reference.
+
+The bring-up and measurement tools (written for the GPU, so far run only with the emulator
+in place of it):
+
+```sh
+python tools/gpu_ladder.py                       # ordered GPU-vs-emulator checks, stops at the first failure
+python tools/timeline.py capture MODEL --out tl/ # per-CU timeline from RECORD_TIMING, Perfetto trace
+python tools/bench.py MODEL.gguf --llama-bench /path/to/llama-bench --estimate-gpu "RX 7900 XTX"
+```
+
+Method and caveats are in [docs/BENCHMARK.md](docs/BENCHMARK.md). No benchmark has been
+run, and no number in this repository is a measurement.
 
 Building and running the kernel later is described in [hip/README.md](hip/README.md) and
 [docs/SETUP_LATER.md](docs/SETUP_LATER.md).

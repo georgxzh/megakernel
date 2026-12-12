@@ -760,11 +760,21 @@ with the constants the kernel was really compiled with.
 - **Opcode / bounds validation** in debug builds (`MK_DEBUG=1`): unknown opcode, an
   out-of-range counter index, or an out-of-range row block write an error record and abort.
 - **Timing records** (`RECORD_TIMING`): `wall_clock64()` at fetch, ready (dependencies met) and
-  done for each instruction. `bench/timeline.py` renders per-CU timelines (Chrome trace JSON
-  plus an ASCII summary) showing *wait* vs *work* per worker, the real counterpart of the
-  simulator's idle report.
-- **Layer-by-layer comparison:** the per-layer residual buffers (§7) can be read back after
-  each token and diffed against the PyTorch reference.
+  done for each instruction, in `timing[worker][queue_pos][3]`. `megakernel/timeline.py`
+  (CLI: `tools/timeline.py`) captures several decode launches into a JSON dump. It reports
+  makespan, launch gaps, and the busy / wait / tail share per worker, op and layer, and
+  exports a Chrome / Perfetto trace in the simulator's format: the measured counterpart of
+  the simulator's idle report. The emulator writes **synthetic** stamps (fixed ticks per op,
+  `SYNTH_TICKS`), so the whole path is testable without a GPU; reports label them.
+- **Layer-by-layer comparison** (`megakernel/diag.py`): two engines (GPU and emulator) are
+  driven teacher-forced, one decode launch per position. After each launch the K/V rows,
+  both per-layer residual halves (`mid` after attention, `out` after the MLP) and the logits
+  are compared. The first (position, layer, stage) over tolerance names the op to look at.
+- **Bring-up ladder** (`tests/gpu/ladder.py`, `tools/gpu_ladder.py`): ordered steps from
+  "library loads" to "real model matches PyTorch". The steps cover worker counts, the
+  timeout path, bit-exact determinism over 512 tokens and position 9000. See
+  [BENCHMARK.md](BENCHMARK.md). The unit tests run it with the emulator as the device under
+  test.
 
 ## 17. Supported models
 
