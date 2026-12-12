@@ -262,7 +262,14 @@ def gguf_model_config(g: GgufFile) -> ModelConfig:
         raise GgufError("token_embd.weight missing")
     V = emb.shape[0]
     stype = md.get(a + "rope.scaling.type", "none")
-    if stype not in ("none", None):
+    scaling = None
+    if stype in ("linear", "yarn"):
+        scaling = {"rope_type": stype, "factor": float(_mdget(md, a + "rope.scaling.factor"))}
+        if stype == "yarn":
+            scaling["original_max_position_embeddings"] = int(_mdget(md, a + "rope.scaling.original_context_length"))
+            if a + "rope.scaling.attn_factor" in md:
+                scaling["attention_factor"] = float(md[a + "rope.scaling.attn_factor"])
+    elif stype not in ("none", None):
         raise UnsupportedModel(f"GGUF rope scaling type {stype!r} is not supported")
     cfg: Dict[str, Any] = dict(
         model_type=arch, hidden_size=D, intermediate_size=int(_mdget(md, a + "feed_forward_length")),
@@ -272,7 +279,11 @@ def gguf_model_config(g: GgufFile) -> ModelConfig:
         max_position_embeddings=int(md.get(a + "context_length", 4096)),
         tie_word_embeddings="output.weight" not in g.tensors,
         attention_bias="blk.0.attn_q.bias" in g.tensors, hidden_act="silu")
+    if scaling:
+        cfg["rope_scaling"] = scaling
     if "rope_freqs.weight" in g.tensors:
+        if scaling:
+            raise UnsupportedModel("both rope_freqs.weight and rope.scaling.type")
         t = g.tensors["rope_freqs.weight"]
         cfg["rope_scaling"] = {"rope_type": "factors",
                                "factors": to_floats(g.raw("rope_freqs.weight"), TYPE_NAMES[t.ggml_type])}

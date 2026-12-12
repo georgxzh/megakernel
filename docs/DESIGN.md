@@ -784,6 +784,47 @@ config at load time; the loader reads them from the file, these are only for pla
 Note that for Qwen3, `H·d ≠ D` (for example 16 × 128 = 2048 vs D = 1024). Nothing in the
 design assumes `H·d = D`.
 
+## 17a. Text layer, long context and serving (Phase 7)
+
+Everything here is host-side Python (standard library only). The kernel is unchanged.
+
+- **Tokenizer** (`megakernel/text/tokenizer.py`): byte-level BPE, loaded from
+  `tokenizer.json` or GGUF metadata.
+  - The pipeline is the same as HF `tokenizers`: split on added tokens, NFC (Qwen),
+    regex `Split` (Isolated), GPT-2 byte alphabet, merges by rank, `ignore_merges` (Llama 3).
+  - The Oniguruma patterns are translated to Python `re`. `\p{L}` / `\p{N}` come from
+    `unicodedata`, and `\s` is Unicode `White_Space`. **(verify against HF `tokenizers` on
+    real vocabularies.)**
+- **Chat formats** (`megakernel/text/chat.py`): the Jinja templates of Qwen2.5 (ChatML with
+  the default system prompt read from the template), Qwen3 (thinking, `enable_thinking`,
+  reasoning stripped from earlier turns) and Llama 3.x (date header) are reimplemented in
+  Python, without tool calling (D15). An unknown template falls back to `jinja2` when it is
+  importable; that path is untested.
+- **Text generation** (`megakernel/text/generate.py`):
+  - The prompt must leave room for one new token. `max_tokens` is clipped at the end of the
+    context, and the finish reason is then `length`.
+  - Stop *tokens* stop on the GPU: EOS ids plus the format's end-of-turn token.
+  - Stop *strings* are matched in the decoded text. While streaming, text that could still
+    become a stop string is held back.
+  - Chat histories that do not fit lose their oldest turns (`fit_messages`).
+  - The engine's prefix reuse makes follow-up turns prefill only what changed.
+- **Long context** (8k+): nothing in the kernel depends on the context length beyond buffer
+  sizes.
+  - KV indices are `size_t`. Attention splits adapt their key ranges to `pos` (§5). RoPE
+    angles are `fp32 pos · inv_freq` plus full-range `sincosf`, the same precision as HF.
+  - New RoPE scalings: `linear` and static `yarn`. YaRN's cos/sin factor `m` multiplies q and
+    k, i.e. every logit by `m²`, so it is folded into `attn_scale` (D17).
+  - Tested at position 9000 on the emulator, with an injected KV cache.
+  - The limits are memory and prefill time (D5): an 8k prompt is 8k prefill launches.
+- **Server** (`megakernel/server.py`): OpenAI-compatible `/v1/chat/completions`,
+  `/v1/completions` and `/v1/models`, with SSE streaming, over `http.server`.
+  - Batch 1: requests are serialized by a lock (D18).
+  - Penalties are ignored and logged (D16). Unsupported fields (`n` > 1, `logprobs`, tools,
+    JSON mode) are rejected with HTTP 400.
+  - The default bind is 127.0.0.1, with an optional bearer API key.
+- **CLI** (`python -m megakernel`): `info`, `tokenize`, `generate`, `chat`, `serve`.
+  `--device emu` runs the emulator (tiny models only).
+
 ## 18. Known limitations and deliberate deviations
 
 | Id | What | Why / mitigation |
@@ -801,6 +842,10 @@ design assumes `H·d = D`.
 | D11 | RMSNorm output and SiLU(gate)·up are rounded to fp16 before the next matvec | Same as HF fp16 inference; differs from an fp32 reference by fp16 rounding only. |
 | D12 | Quantized K ranges start on a 32-element group | `k_align = 32` for quantized models. If `group_size · head_dim` is not a multiple of 32, the O-projection uses fewer, larger split-K chunks (e.g. 1 instead of 2): less overlap of attention and O-projection. None of the 7 target models is affected. |
 | D13 | A quantized tied LM head is a separate copy; the embedding stays fp16 | One gathered fp16 row per token is cheap; the LM head is streamed in full every token, so it is quantized. Costs extra memory (e.g. 151936 × 896 × 8.5 bits ≈ 145 MB for Qwen2.5-0.5B at int8). |
+| D15 | Chat templates reimplemented in Python, no tool calling | No Jinja engine without installs. The four built-in formats follow the published templates; `jinja2` (if present) renders unknown ones. Must be checked against `apply_chat_template` (SETUP_LATER). |
+| D16 | No presence / frequency / repetition penalties | Sampling runs on the GPU over the top-64 candidates; penalties need the token history in `SAMPLE`. The server ignores them with a logged warning. Roadmap: a per-request token bitmap in `SAMPLE`. |
+| D17 | YaRN attention factor folded into `attn_scale` | Exact in real arithmetic. The cached keys lack the factor, so their fp16 rounding differs slightly from HF's. |
+| D18 | Server is batch 1, one request at a time | The kernel decodes one sequence. Concurrent requests queue on a lock; a streaming client that disconnects frees the engine at once. |
 | D14 | Quantized tiles hold 30 / 56 rows | Not a multiple of instruction row counts, so the last row group of an instruction often uses its page only partly (wasted ring slots, not bandwidth). Tuning item: align `*_rows` to these values for quantized models. |
 
 **Top risks, also carried in STATUS.md:**

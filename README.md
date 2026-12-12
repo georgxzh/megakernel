@@ -171,6 +171,33 @@ eng = open_engine("path/to/Llama-3.2-1B", config=EngineConfig(quant=QuantConfig.
 eng = open_engine("llama-3.2-1b-q4_0.gguf")
 ```
 
+### Text, CLI and server
+
+[megakernel/text](megakernel/text) and [megakernel/server.py](megakernel/server.py) are pure Python.
+
+- **Tokenizer**: byte-level BPE from `tokenizer.json` or GGUF metadata (Qwen2.5, Qwen3 and
+  Llama 3 all use it). The pre-tokenizer regexes are translated to Python `re`, with Unicode
+  classes generated from `unicodedata`.
+- **Chat formats**: Qwen2.5 ChatML, Qwen3 (with `enable_thinking`) and Llama 3.x are
+  reimplemented from their Jinja templates (no tool calling).
+- **Generation**: stop strings, streaming text with UTF-8 and stop-string hold-back,
+  finish reasons, context-length checks, history trimming. KV prefix reuse keeps multi-turn
+  chats cheap.
+- **Long context**: 8k+ contexts, with `linear` and `yarn` RoPE scaling alongside `llama3`.
+  Tested at position 9000 on the emulator.
+- **Server**: OpenAI-compatible `/v1/chat/completions`, `/v1/completions` and `/v1/models`,
+  with SSE streaming, over `http.server`. Batch 1; penalties are not supported (DESIGN D16).
+
+```sh
+python -m megakernel info  path/to/Qwen2.5-1.5B-Instruct --quant int4-lm8 --max-ctx 16384
+python -m megakernel chat  path/to/Qwen3-1.7B --quant int4-lm8
+python -m megakernel generate llama-3.2-1b-q4_0.gguf -p "Write a haiku about GPUs" --max-tokens 64
+python -m megakernel serve path/to/Llama-3.2-3B-Instruct --port 8000   # http://127.0.0.1:8000/v1
+```
+
+`info` and `tokenize` need no GPU. The other commands use HIP device 0, which is untested;
+`--device emu` runs the emulator, usable only for the tiny test models.
+
 ## Supported models
 
 | Model | L | D | H / G | d | F | V | specifics |
@@ -185,7 +212,7 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 
 | Path | Contents |
 |---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | full design: ISA, memory layout, sync protocol, hazard analysis, scheduler proof, LDS plan, deviations D1–D11, risks |
+| [docs/DESIGN.md](docs/DESIGN.md) | full design: ISA, memory layout, sync protocol, hazard analysis, scheduler proof, LDS plan, deviations D1–D18, risks |
 | [docs/PERF_MODEL.md](docs/PERF_MODEL.md), [docs/SIMULATOR.md](docs/SIMULATOR.md) | theoretical estimates and simulated schedules |
 | [hip/](hip/README.md) | the kernel (`src/megakernel.hip`, `include/mk_*.h`), C host API, CMake/Makefile |
 | `megakernel/isa.py`, `megakernel/sched/` | instruction format; token DAG, cost model, list schedulers, static validator |
@@ -193,6 +220,7 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 | `megakernel/kernel_ref.py` | Python mirrors of device algorithms (Philox, radix select, SAMPLE, tile streams, page ring) |
 | `megakernel/hf/`, `megakernel/runtime/` | loader, packing, programs, ctypes binding, engine, functional emulator |
 | `megakernel/quant/` | int8/int4 formats and quantizers, GGUF reader/writer |
+| `megakernel/text/`, `megakernel/server.py`, `megakernel/cli.py` | tokenizer, chat formats, text generation, OpenAI-compatible server, CLI |
 | `megakernel/reference/` | pure-Python HF-convention reference (tiny models), PyTorch reference (real models, untested) |
 | `tools/` | `gen_isa_header.py`, `perf_model.py`, `simulate.py` |
 
@@ -201,7 +229,7 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 Only the Python standard library is needed (developed with CPython 3.14). Nothing here uses a GPU.
 
 ```sh
-python -m unittest discover -s tests/unit -t .        # 142 tests, ~35 s
+python -m unittest discover -s tests/unit -t .        # 187 tests, ~90 s
 MK_SLOW_TESTS=1 python -m unittest tests.unit.test_simulator
 python tools/simulate.py --model Qwen2.5-1.5B --fmt int4
 python tools/gen_isa_header.py --check
@@ -215,6 +243,10 @@ dequantizes identically, and for GGUF files. A Q8_0/Q4_0 GGUF file gives bit-ide
 logits to the same weights quantized from safetensors. Fault injections must all be
 detected: wrong RoPE permutation, constant parity, counters not reset, corrupted wait counts,
 unsupported weight formats, swapped int4 nibbles and missing scale arrays.
+
+The text stack is tested on the same emulator, with tiny trained BPE tokenizers: the
+tokenizer, chat formats, stop strings, streaming, the OpenAI request handler and the CLI.
+At position 9000, the engine's decode with an injected KV cache matches the reference.
 
 Building and running the kernel later is described in [hip/README.md](hip/README.md) and
 [docs/SETUP_LATER.md](docs/SETUP_LATER.md).

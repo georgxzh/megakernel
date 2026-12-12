@@ -175,7 +175,7 @@ class TestConfig(unittest.TestCase):
     def test_unsupported_rejected(self):
         good = hf_config_for(MODELS["Qwen2.5-0.5B"])
         for bad in (dict(model_type="mistral"), dict(hidden_act="gelu"), dict(use_sliding_window=True),
-                    dict(rope_scaling=dict(rope_type="yarn", factor=4.0)), dict(mlp_bias=True),
+                    dict(rope_scaling=dict(rope_type="dynamic", factor=4.0)), dict(mlp_bias=True),
                     dict(hidden_size=900)):
             with self.assertRaises(UnsupportedModel, msg=str(bad)):
                 parse_config({**good, **bad})

@@ -1,6 +1,6 @@
 # STATUS
 
-**Current phase:** Phase 6 (quantization) complete. GPU code: written, **never compiled or run**. Next: Phase 7 (sampling API, chat templates, 8k+ context, CLI, OpenAI server).
+**Current phase:** Phase 7 (text layer, long context, CLI, OpenAI server) complete. GPU code: written, **never compiled or run**. Next: Phase 8 (GPU test ladder, benchmark script vs llama.cpp, timeline tool; written, not run).
 
 ## What exists
 - `docs/DESIGN.md`: architecture (mermaid), NVIDIA→AMD terminology, persistent kernel and
@@ -61,8 +61,19 @@
   - Packing, emulator, engine (`EngineConfig.quant`, `open_engine("x.gguf")`), references
     (`PyReference(quant=...)`, `torch_ref.quant_dequant`, untested).
 
+- Phase 7, text layer and serving (pure Python):
+  - `megakernel/text/tokenizer.py`: byte-level BPE from `tokenizer.json` / GGUF metadata,
+    pre-tokenizer regexes translated to Python `re`.
+  - `megakernel/text/chat.py`: Qwen2.5 / Qwen3 / Llama 3.x chat formats, history fitting.
+  - `megakernel/text/generate.py`: `TextEngine` (stop strings, streaming text, finish
+    reasons, context checks).
+  - `megakernel/server.py`: OpenAI-compatible server (`/v1/chat/completions`,
+    `/v1/completions`, `/v1/models`, SSE).
+  - `megakernel/cli.py`: `python -m megakernel info|tokenize|generate|chat|serve`.
+  - RoPE `linear` and `yarn` scaling (HF config and GGUF metadata).
+
 ## Tested (pure Python, run locally with `python -m unittest discover -s tests/unit -t .`)
-All 142 unit tests pass on Python 3.14.6 (~35 s). `MK_SLOW_TESTS=1` additionally runs every
+All 186 unit tests pass on Python 3.14.6 (~90 s); 1 more (real socket) is opt-in. `MK_SLOW_TESTS=1` additionally runs every
 real model through the simulator (passes).
 - `test_perf_model.py` (14): arithmetic of the performance model, not its assumptions.
 - `test_isa.py` (9): encode/decode round trips, header layout, rejection of bad values/words.
@@ -112,6 +123,28 @@ real model through the simulator (passes).
   workers within 5e-3 of a quantization-aware reference, GGUF Q8_0/Q4_0 files end to end,
   GGUF logits bit-identical to the same weights quantized from safetensors, `open_engine` on
   a `.gguf`, mixed source formats; fault injections (swapped nibbles, missing scales).
+- `test_text.py` (24):
+  - pre-tokenizer splits checked against hand-derived expectations (backtracking,
+    lookahead, `(?i)`, `\r\n`, digit grouping), Unicode classes, full coverage of the
+    input;
+  - BPE merge order, `ignore_merges`, byte map, UTF-8 across tokens, stream decoding, added
+    tokens (strip flags, `split_special=False`), NFC, round trips, HF loading variants and
+    errors, GGUF tokenizer == HF tokenizer;
+  - chat formats vs hand-written expected strings (ChatML with default system, tools,
+    Qwen3 thinking rules, Llama 3 date header and trim), fitting;
+  - `TextEngine` on the emulator: stream == complete, stop strings (also spanning tokens),
+    stop tokens, context limits, base model without a template.
+- `test_serving.py` (20 run + 1 opt-in):
+  - the OpenAI handler without sockets: health, models, 404/405, auth, chat and completion
+    shapes and usage, prefix-cache accounting, SSE streams equal to the non-streamed text,
+    stop strings, seeded sampling, 16 rejected requests (n > 1, logprobs, tools, bad values, ...), context overflow,
+    disconnect releasing the engine, concurrent requests serialized;
+  - the CLI: `info`, `tokenize`, `generate` (equal to the library output), the `chat` REPL
+    with KV reuse across turns, a GGUF model, errors;
+  - **long context**: decode at position 9000 with an injected KV cache matches the
+    reference (Qwen2 + YaRN, Llama 3 scaling) within 5e-3, while the reference with half
+    the cache removed is far off;
+  - YaRN values by hand, GGUF YaRN metadata.
 - Test findings fixed in Phase 6: `gate`/`up` with different formats reached the kernel (it
   raised `BAD_FORMAT` correctly; the config is now rejected up front); the safetensors
   reader leaked a file handle when it rejected a file.
@@ -136,6 +169,15 @@ that protocol (fences, cache bits, atomics) is not.
   `hf/safetensors.py` and `quant/formats.py`. No real checkpoint or GGUF file has been
   loaded (no downloads). The GGUF reader is tested only against files written by our own
   writer; the llama q/k permutation follows llama.cpp's converter as remembered (verify).
+- Phase 7 against real artifacts:
+  - The tokenizer has never seen a real vocabulary. It is not compared with HF `tokenizers`;
+    the Unicode tables come from Python's `unicodedata`, not the Rust crate's.
+  - The chat formats are not compared with `apply_chat_template`; the expected strings in the
+    tests are hand-written from the templates as remembered.
+  - YaRN follows HF's formulas as remembered, and HF changed how the factor is derived across
+    versions (verify).
+  - The `jinja2` fallback has never run.
+  - The HTTP adapter has not been exercised over a socket (the opt-in test exists).
 - The quantized HIP path (`mk_quant.h`, quantized tiles, `mk_matvec_quant_piece`): only its
   arithmetic and tile order are mirrored in Python; the HIP code itself never compiled.
 - **All GPU code in `hip/`.** It has never been compiled: `hipcc` is not installed here
@@ -181,6 +223,14 @@ Phase 4 code, most likely to break first:
 5. **Wave64 build** (`MK_WAVE64`): written for both widths, but only the wave32 path is
    the default; reductions and ballots differ.
 6. **SAMPLE edge cases**: many ties at the 64th logit, or `top_p` with NaN logits.
+
+## Phase 7 notes
+- Done: tokenizer, chat formats, text generation, CLI, OpenAI server, YaRN / linear RoPE,
+  long-context checks.
+- Not done:
+  - penalties (D16), logprobs and tool calling;
+  - prefill is still one launch per token, so an 8k prompt costs 8k launches (D5);
+  - the server is batch 1 (D18).
 
 ## Phase 5 notes
 - Done: head-less prefill program (D10 resolved), q/k pair interleave, row-major weights,

@@ -4,6 +4,20 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-12 — Phase 7: text layer, long context, CLI, OpenAI server
+- Added `megakernel/text/`:
+  - `tokenizer.py`: byte-level BPE from `tokenizer.json` or GGUF metadata; Oniguruma
+    patterns translated to Python `re`.
+  - `chat.py`: Qwen2.5 / Qwen3 / Llama 3.x chat formats, history fitting.
+  - `generate.py`: `TextEngine` with stop strings, streaming text and finish reasons.
+- Added `megakernel/server.py` (OpenAI-compatible, SSE, batch 1) and `megakernel/cli.py` /
+  `python -m megakernel` (`info`, `tokenize`, `generate`, `chat`, `serve`).
+- RoPE: `linear` and `yarn` scaling; the YaRN attention factor is folded into `attn_scale`.
+  GGUF `rope.scaling.*` metadata is read.
+- Tests: `test_text.py` (24) and `test_serving.py` (20 + 1 opt-in socket test), including
+  decode at position 9000. 186 tests pass.
+- DESIGN §17a, D15–D18; SETUP_LATER checks for tokenizer and chat templates.
+
 ### 2026-12-12 — Phase 6: quantization
 - Added `megakernel/quant/`: int8 / int4 formats (groups of 32, fp16 scales; GGUF Q8_0 /
   Q4_0 compatible), llama.cpp reference quantizers, `QuantConfig`, GGUF v2/v3 reader/writer

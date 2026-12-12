@@ -2,7 +2,7 @@
 
 Supported families (DESIGN §17): ``qwen2`` (Qwen2.5: q/k/v bias), ``qwen3`` (q/k RMSNorm,
 explicit ``head_dim``) and ``llama`` (Llama-3.2, ``llama3`` RoPE frequency scaling). Anything
-else, or an unsupported feature of these (sliding-window attention, YaRN/dynamic RoPE,
+else, or an unsupported feature of these (sliding-window attention, dynamic RoPE,
 non-SiLU activations), is refused with a clear message instead of silently producing wrong
 outputs.
 """
@@ -45,26 +45,81 @@ class ModelConfig:
 
     @property
     def attn_scale(self) -> float:
-        return 1.0 / math.sqrt(self.dims.head_dim)
+        """Softmax scale. YaRN multiplies cos and sin by an attention factor m, so q and k
+        both carry m and every logit carries m^2: it is folded in here (exact up to the fp16
+        rounding of the cached keys)."""
+        m = rope_attention_factor(self.rope_scaling)
+        return m * m / math.sqrt(self.dims.head_dim)
 
     def inv_freq(self) -> List[float]:
         """RoPE inverse frequencies (fp32 values), including Llama-3 scaling."""
         return rope_inv_freq(self.dims.head_dim, self.rope_theta, self.rope_scaling)
 
 
+ROPE_KINDS = (None, "default", "linear", "llama3", "yarn", "factors")
+
+
+def _rope_kind(scaling: Optional[Mapping[str, Any]]):
+    return scaling.get("rope_type", scaling.get("type")) if scaling else None
+
+
+def rope_attention_factor(scaling: Optional[Mapping[str, Any]]) -> float:
+    """YaRN's cos/sin multiplier (HF ``_compute_yarn_parameters``); 1 for other kinds."""
+    if _rope_kind(scaling) != "yarn":
+        return 1.0
+    if scaling.get("attention_factor") is not None:
+        return float(scaling["attention_factor"])
+    factor = float(scaling["factor"])
+
+    def get_mscale(scale: float, m: float = 1.0) -> float:
+        return 1.0 if scale <= 1 else 0.1 * m * math.log(scale) + 1.0
+
+    ms, msa = scaling.get("mscale"), scaling.get("mscale_all_dim")
+    if ms and msa:
+        return get_mscale(factor, float(ms)) / get_mscale(factor, float(msa))
+    return get_mscale(factor)
+
+
 def rope_inv_freq(head_dim: int, theta: float, scaling: Optional[Mapping[str, Any]] = None) -> List[float]:
-    """HF ``_compute_default_rope_parameters`` / ``_compute_llama3_parameters``, rounded to fp32.
+    """HF ``_compute_default_rope_parameters`` / ``_linear_`` / ``_llama3_`` / ``_yarn_parameters``,
+    rounded to fp32.
 
     HF evaluates these formulas in float32 torch ops; we evaluate in double and round once, so
     individual values may differ from HF by an ulp (an angle error far below fp16 resolution
     of the rotated q/k)."""
     d = head_dim
     inv = [1.0 / (theta ** (2 * i / d)) for i in range(d // 2)]
-    kind = None
-    if scaling:
-        kind = scaling.get("rope_type", scaling.get("type"))
+    kind = _rope_kind(scaling)
     if kind in (None, "default"):
         pass
+    elif kind == "linear":
+        inv = [f / float(scaling["factor"]) for f in inv]
+    elif kind == "yarn":
+        # Static YaRN (Qwen2.5 / Qwen3 long-context configs). The factor comes from
+        # rope_scaling; the correction range from original_max_position_embeddings (verify
+        # against the transformers version used for comparison: newer releases derive the
+        # attention factor from max_position_embeddings / original_max_position_embeddings).
+        factor = float(scaling["factor"])
+        old = float(scaling.get("original_max_position_embeddings") or 4096)
+        beta_fast = float(scaling.get("beta_fast") or 32)
+        beta_slow = float(scaling.get("beta_slow") or 1)
+        truncate = scaling.get("truncate", True)
+
+        def corr_dim(rot: float) -> float:
+            return (d * math.log(old / (rot * 2 * math.pi))) / (2 * math.log(theta))
+
+        lo, hi = corr_dim(beta_fast), corr_dim(beta_slow)
+        if truncate:
+            lo, hi = math.floor(lo), math.ceil(hi)
+        lo, hi = max(lo, 0), min(hi, d - 1)
+        if lo == hi:
+            hi += 0.001
+        out = []
+        for i, f in enumerate(inv):
+            ramp = min(1.0, max(0.0, (i - lo) / (hi - lo)))
+            extrap = 1.0 - ramp  # share of the original (extrapolated) frequency
+            out.append((f / factor) * (1 - extrap) + f * extrap)
+        inv = out
     elif kind == "llama3":
         factor = float(scaling["factor"])
         lo = float(scaling["low_freq_factor"])
@@ -89,7 +144,7 @@ def rope_inv_freq(head_dim: int, theta: float, scaling: Optional[Mapping[str, An
             raise UnsupportedModel(f"rope factors: {len(fac)} values for head_dim {d}")
         inv = [f / g for f, g in zip(inv, fac)]
     else:
-        raise UnsupportedModel(f"RoPE scaling {kind!r} is not supported (only default and llama3)")
+        raise UnsupportedModel(f"RoPE scaling {kind!r} is not supported (default, linear, llama3, yarn)")
     return [_f32(x) for x in inv]
 
 
@@ -135,7 +190,7 @@ def parse_config(cfg: Mapping[str, Any], generation: Optional[Mapping[str, Any]]
             if int(x) not in ids:
                 ids.append(int(x))
     scaling = cfg.get("rope_scaling")
-    if scaling and scaling.get("rope_type", scaling.get("type")) not in (None, "default", "llama3", "factors"):
+    if scaling and _rope_kind(scaling) not in ROPE_KINDS:
         raise UnsupportedModel(f"rope_scaling {scaling!r} is not supported")
     mc = ModelConfig(
         family=mt, dims=dims, rms_eps=float(cfg.get("rms_norm_eps", 1e-6)),

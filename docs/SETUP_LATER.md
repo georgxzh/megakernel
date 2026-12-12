@@ -17,7 +17,23 @@ a later GPU run needs. Phase 9 completes it with exact steps.
 | llama.cpp | not installed | the benchmark baseline (Phase 8), `llama-quantize --pure` to make pure Q4_0/Q8_0 GGUF files |
 | A real GGUF file (Q4_0 / Q8_0, `--pure`) | no (no downloads) | checking the llama q/k row un-permutation against llama.cpp's converter (DESIGN §7a, verify) |
 | A real checkpoint (e.g. Qwen2.5-0.5B-Instruct safetensors) | no (no downloads) | first end-to-end run |
+| HF `tokenizers` + real `tokenizer.json` files | no | checking `megakernel/text/tokenizer.py` token-for-token (see below) |
+| `transformers` (`apply_chat_template`) | no | checking the built-in chat formats string-for-string (see below) |
+| `jinja2` | optional, not installed | rendering chat templates the built-in formats do not recognize (untested path) |
 | A supported Radeon GPU (gfx1100 / gfx1201) | not checked | running anything in `hip/` |
+
+## Checks for the text layer (once the tools above exist)
+
+1. Tokenizer: for each target model, encode a few MB of mixed text (code, CJK, emoji, digits,
+   whitespace runs, `\r\n`, special-token strings) with HF `tokenizers` and with
+   `megakernel.text.Tokenizer.from_dir`. The ids must be equal. Also compare `from_gguf` on a
+   llama.cpp-converted file.
+2. Chat formats: `tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)`
+   vs `ChatFormat.render` for Qwen2.5, Qwen3 (`enable_thinking` both ways, multi-turn with
+   reasoning) and Llama 3.2 (pass the same `date_string`).
+3. Server over a real socket: `MK_SOCKET_TESTS=1 python -m unittest tests.unit.test_serving`
+   binds 127.0.0.1 on a free port. It is off by default; nothing in the default test run
+   opens a socket. Then try an OpenAI client against `python -m megakernel serve`.
 
 ## Library location
 

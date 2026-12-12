@@ -89,7 +89,7 @@ GGML_OF = {"F32": gguf.GGML_F32, "F16": gguf.GGML_F16, "Q8_0": gguf.GGML_Q8_0, "
 
 
 def write_gguf_model(path: str, family: str, seed: int = 0, mtype: str = "Q8_0", embed_type: str = "F16",
-                     out_type: str = None, types: Dict = None, **overrides) -> Dict:
+                     out_type: str = None, types: Dict = None, extra_metadata: Dict = None, **overrides) -> Dict:
     """The same random model as :func:`write_model`, written as one GGUF file the way
     llama.cpp's converter lays it out (names, metadata, llama q/k row permutation, 1-D norms
     in F32, matrices in ``mtype``; ``types`` overrides per GGUF tensor name)."""
@@ -144,5 +144,122 @@ def write_gguf_model(path: str, family: str, seed: int = 0, mtype: str = "Q8_0",
         base = rope_inv_freq(d, cfg["rope_theta"])
         scaled = rope_inv_freq(d, cfg["rope_theta"], cfg["rope_scaling"])
         tensors["rope_freqs.weight"] = (gguf.GGML_F32, (d // 2,), encode_floats([b / s for b, s in zip(base, scaled)], "F32"))
+    md.update(extra_metadata or {})
     gguf.write_gguf(path, md, tensors)
     return cfg
+
+
+# ---------------------------------------------------------------------------------------
+# Tokenizers for the tiny models (byte-level BPE trained on a small corpus)
+# ---------------------------------------------------------------------------------------
+CORPUS = [
+    "The quick brown fox jumps over the lazy dog. Hello world! How are you today?",
+    "user\nassistant\nsystem\nYou are a helpful assistant. What is the capital of France?",
+    "Paris is the capital of France. The answer is 42. Let me think about it step by step.",
+    "def main():\n    print('hello')\n\nIn 2024, there were 1234 tests and 56 failures.",
+]
+SPECIALS = {
+    "qwen2": [("<|endoftext|>", True), ("<|im_start|>", True), ("<|im_end|>", True)],
+    "qwen3": [("<|endoftext|>", True), ("<|im_start|>", True), ("<|im_end|>", True), ("<think>", False),
+              ("</think>", False)],
+    "llama": [("<|begin_of_text|>", True), ("<|end_of_text|>", True), ("<|start_header_id|>", True),
+              ("<|end_header_id|>", True), ("<|eot_id|>", True)],
+}
+TEMPLATES = {  # excerpts with the markers detect_format looks for (not the full templates)
+    "qwen2": ("{%- if messages[0]['role'] == 'system' %}{{- '<|im_start|>system\\n' + messages[0]['content'] }}"
+              "{%- else %}{{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful "
+              "assistant.<|im_end|>\\n' }}{%- endif %}"),
+    "qwen3": "{{- '<|im_start|>assistant\\n' }}{%- if enable_thinking is defined and enable_thinking is false %}"
+             "{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}",
+    "llama": "{{- bos_token }}{{- \"<|start_header_id|>system<|end_header_id|>\\n\\n\" }}"
+             "{{- \"Cutting Knowledge Date: December 2023\\n\" }}",
+}
+
+
+def tokenizer_files(family: str, vocab_size: int = 320):
+    """(tokenizer.json, tokenizer_config.json) dicts for a tiny model of ``family``."""
+    from megakernel.text import tokenizer as T
+
+    specials = SPECIALS[family]
+    pattern = T.PAT_LLAMA3 if family == "llama" else T.PAT_QWEN2
+    n_merge = vocab_size - 256 - len(specials)
+    merges = T.train_bpe(CORPUS, n_merge, pattern)
+    vocab = {T.BYTE_ENC[b]: b for b in range(256)}
+    for a, b in merges:
+        if a + b not in vocab:
+            vocab[a + b] = len(vocab)
+    base = vocab_size - len(specials)
+    assert len(vocab) <= base, (len(vocab), base)
+    added = [dict(id=base + i, content=c, special=sp, lstrip=False, rstrip=False, normalized=False,
+                  single_word=False) for i, (c, sp) in enumerate(specials)]
+    tj = {"version": "1.0", "added_tokens": added,
+          "normalizer": None if family == "llama" else {"type": "NFC"},
+          "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+              {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False},
+              {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
+          "model": {"type": "BPE", "dropout": None, "unk_token": None, "fuse_unk": False, "byte_fallback": False,
+                    "ignore_merges": family == "llama", "vocab": vocab, "merges": [f"{a} {b}" for a, b in merges]},
+          "decoder": {"type": "ByteLevel"}}
+    if family == "llama":
+        tj["post_processor"] = {"type": "TemplateProcessing", "single": [
+            {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}]}
+        tc = {"bos_token": "<|begin_of_text|>", "eos_token": "<|eot_id|>", "chat_template": TEMPLATES[family]}
+    else:
+        tj["post_processor"] = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
+                                "use_regex": False}
+        tc = {"bos_token": None, "eos_token": "<|im_end|>", "chat_template": TEMPLATES[family]}
+    return tj, tc
+
+
+def special_id(family: str, content: str, vocab_size: int = 320) -> int:
+    names = [c for c, _ in SPECIALS[family]]
+    return vocab_size - len(names) + names.index(content)
+
+
+def chat_overrides(family: str, vocab_size: int = 320) -> Dict:
+    """Config overrides so the tiny model's EOS ids are its tokenizer's special tokens."""
+    sid = lambda c: special_id(family, c, vocab_size)  # noqa: E731
+    if family == "llama":
+        return dict(vocab_size=vocab_size, bos_token_id=sid("<|begin_of_text|>"),
+                    eos_token_id=[sid("<|end_of_text|>"), sid("<|eot_id|>")])
+    return dict(vocab_size=vocab_size, bos_token_id=None, eos_token_id=[sid("<|im_end|>"), sid("<|endoftext|>")])
+
+
+def write_chat_model(path: str, family: str, seed: int = 0, vocab_size: int = 320, **overrides) -> Dict:
+    """A tiny model plus tokenizer.json / tokenizer_config.json (a chat-capable model directory)."""
+    ov = chat_overrides(family, vocab_size)
+    ov.update(overrides)
+    cfg = write_model(path, family, seed, **ov)
+    tj, tc = tokenizer_files(family, vocab_size)
+    with open(os.path.join(path, "tokenizer.json"), "w", encoding="utf-8") as fh:
+        json.dump(tj, fh, ensure_ascii=False)
+    with open(os.path.join(path, "tokenizer_config.json"), "w", encoding="utf-8") as fh:
+        json.dump(tc, fh, ensure_ascii=False)
+    return cfg
+
+
+def gguf_tokenizer_metadata(family: str, vocab_size: int = 320) -> Dict:
+    """The same tokenizer as GGUF ``tokenizer.ggml.*`` metadata (as llama.cpp's converter writes it)."""
+    tj, tc = tokenizer_files(family, vocab_size)
+    vocab = tj["model"]["vocab"]
+    tokens = [""] * vocab_size
+    types = [1] * vocab_size
+    for t, i in vocab.items():
+        tokens[i] = t
+    for i in range(vocab_size):
+        if not tokens[i]:
+            tokens[i] = f"[PAD{i}]"
+            types[i] = 5  # unused
+    for a in tj["added_tokens"]:
+        tokens[a["id"]] = a["content"]
+        types[a["id"]] = 3 if a["special"] else 4
+    sid = lambda c: special_id(family, c, vocab_size)  # noqa: E731
+    md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "llama-bpe" if family == "llama" else "qwen2",
+          "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.token_type": types,
+          "tokenizer.ggml.merges": tj["model"]["merges"], "tokenizer.chat_template": tc["chat_template"]}
+    if family == "llama":
+        md.update({"tokenizer.ggml.bos_token_id": sid("<|begin_of_text|>"),
+                   "tokenizer.ggml.eos_token_id": sid("<|eot_id|>"), "tokenizer.ggml.add_bos_token": True})
+    else:
+        md.update({"tokenizer.ggml.eos_token_id": sid("<|im_end|>"), "tokenizer.ggml.add_bos_token": False})
+    return md
