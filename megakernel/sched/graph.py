@@ -181,7 +181,7 @@ def build_token_graph(dims: ModelDims, cfg: ResolvedConfig) -> TokenGraph:
         b.emit(Instruction(Op.LM_HEAD, L - 1, Flag.FINAL_LAYER, (b.wait_on(prev_done),), c_lm,
                            args=dict(row_start=rs, row_count=rc, block=i)))
     n_lm = b.g.counters[c_lm].count
-    b.emit(Instruction(Op.SAMPLE, L - 1, Flag.NONE, (b.wait_on(c_lm),), None, args=dict(n_blocks=n_lm)))
+    b.emit(Instruction(Op.SAMPLE, L - 1, Flag.NONE, (b.wait_on(c_lm),), None, args=dict(n_blocks=n_lm, block_rows=cfg.lm_rows)))
 
     # Resolve lazy wait counts: every wait is for all increments the counter gets per token.
     for n in b.g.nodes:

@@ -55,26 +55,28 @@ python tools/simulate.py --model Llama-3.2-1B --trace t.json      # open in ui.p
    fit in the LDS activation region. The kernel can stream an instruction's K range through
    that region in pieces, so the restriction was removed (DESIGN §12).
 3. **Qwen3 is the weakest case,** as predicted by deviation D3 (whole-head q/k blocks for
-   q/k-norm): 68–76% efficiency, with 30–47% of worker time waiting. The roadmap fix (move
+   q/k-norm): 67–75% efficiency, with 29–46% of worker time waiting. The roadmap fix (move
    q/k-norm + RoPE into `ATTN_PARTIAL`) is now backed by a simulation result.
 
 ## Simulated results (RX 7900 XTX specs, 96 workers, context 1024, default schedule)
 
 *Simulated with the guessed cost model, not measured.* "Bandwidth-ideal" = bytes streamed
-/ (85% of peak bandwidth). "Efficiency" = ideal / makespan.
+/ (85% of peak bandwidth). "Efficiency" = ideal / makespan. Same settings as
+`tools/simulate.py` (seed 0, jitter 0.1). Regenerated in Phase 4 after the kernel's limit of
+512 output rows per instruction (more, smaller LM-head blocks for the Qwen vocabularies).
 
 | Model | fmt | instructions | makespan µs | bandwidth-ideal µs | efficiency | busy | waiting | tail |
 |---|---|---|---|---|---|---|---|---|
-| Qwen2.5-0.5B | fp16 | 15,097 | 1,478 | 1,227 | 83% | 73% | 23% | 4% |
-| Qwen2.5-0.5B | int4 | 15,097 | 507 | 356 | 70% | 64% | 32% | 4% |
-| Qwen2.5-1.5B | fp16 | 22,581 | 4,252 | 3,820 | 90% | 83% | 15% | 3% |
-| Qwen2.5-1.5B | int4 | 22,581 | 1,314 | 1,101 | 84% | 79% | 19% | 2% |
-| Qwen2.5-3B | fp16 | 26,689 | 8,765 | 7,611 | 87% | 81% | 17% | 2% |
-| Qwen2.5-3B | int4 | 26,689 | 2,566 | 2,175 | 85% | 78% | 21% | 2% |
-| Qwen3-0.6B | fp16 | 20,425 | 2,299 | 1,606 | 70% | 56% | 41% | 3% |
-| Qwen3-0.6B | int4 | 20,425 | 815 | 556 | 68% | 50% | 47% | 3% |
-| Qwen3-1.7B | fp16 | 20,425 | 5,854 | 4,362 | 75% | 68% | 29% | 2% |
-| Qwen3-1.7B | int4 | 20,425 | 1,743 | 1,331 | 76% | 63% | 35% | 2% |
+| Qwen2.5-0.5B | fp16 | 15,130 | 1,529 | 1,227 | 80% | 70% | 23% | 7% |
+| Qwen2.5-0.5B | int4 | 15,130 | 519 | 356 | 69% | 62% | 31% | 7% |
+| Qwen2.5-1.5B | fp16 | 22,614 | 4,348 | 3,820 | 88% | 81% | 14% | 5% |
+| Qwen2.5-1.5B | int4 | 22,614 | 1,346 | 1,101 | 82% | 77% | 18% | 5% |
+| Qwen2.5-3B | fp16 | 26,722 | 8,901 | 7,611 | 86% | 80% | 17% | 3% |
+| Qwen2.5-3B | int4 | 26,722 | 2,604 | 2,175 | 84% | 76% | 20% | 3% |
+| Qwen3-0.6B | fp16 | 20,458 | 2,360 | 1,606 | 68% | 54% | 40% | 6% |
+| Qwen3-0.6B | int4 | 20,458 | 832 | 556 | 67% | 49% | 46% | 5% |
+| Qwen3-1.7B | fp16 | 20,458 | 5,953 | 4,362 | 73% | 67% | 29% | 4% |
+| Qwen3-1.7B | int4 | 20,458 | 1,776 | 1,331 | 75% | 61% | 34% | 4% |
 | Llama-3.2-1B | fp16 | 13,392 | 3,469 | 3,070 | 89% | 83% | 15% | 2% |
 | Llama-3.2-1B | int4 | 13,392 | 1,045 | 893 | 85% | 79% | 19% | 2% |
 | Llama-3.2-3B | fp16 | 23,220 | 8,854 | 8,019 | 91% | 86% | 13% | 1% |

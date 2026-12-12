@@ -60,7 +60,7 @@ ARG_LAYOUT: Dict[Op, Tuple[str, ...]] = {
     Op.GATE_UP_SILU: ("row_start", "row_count"),
     Op.DOWN_RESID: ("row_start", "row_count", "k_start", "k_count"),
     Op.LM_HEAD: ("row_start", "row_count", "block"),
-    Op.SAMPLE: ("n_blocks",),
+    Op.SAMPLE: ("n_blocks", "block_rows"),  # block_rows: LM_HEAD rows per block (saturated rescan)
     Op.END: (),
 }
 

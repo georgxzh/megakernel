@@ -123,7 +123,7 @@ flowchart TB
             WN["Worker N-1"]
         end
         CTR["Counters<br/>(epoch-based, global memory)"]
-        WTS["Weights<br/>fp16 / int8 / int4, pre-tiled"]
+        WTS["Weights<br/>fp16 / int8 / int4, row-major"]
         KV["KV cache<br/>[layer][kv_head][pos][head_dim]"]
         ACT["Activations + residual accumulators<br/>(fp32 residual, double-buffered by token parity)"]
         TOK["Token ring + finished flag"]
@@ -208,7 +208,7 @@ parallel LM head.
 | 2 | `ATTN_PARTIAL` | GQA decode attention for all q heads of one KV head, over one split of the key range; online softmax | (layer, kv_head, split) |
 | 3 | `ATTN_REDUCE` | Merge the split partials (log-sum-exp), normalize, write attention output | (layer, kv_head) |
 | 4 | `O_PROJ_RESID` | O-projection over the input slice of one KV head's q heads + atomic add into the residual accumulator | (row block, KV-head input chunk) |
-| 5 | `GATE_UP_SILU` | RMSNorm(x) → gate and up matvec (interleaved weights) → SiLU(gate)·up | A block of intermediate rows |
+| 5 | `GATE_UP_SILU` | RMSNorm(x) → gate and up matvec (two matrices, same rows) → SiLU(gate)·up | A block of intermediate rows |
 | 6 | `DOWN_RESID` | Down-projection over one input chunk + atomic add into the residual accumulator | (row block, input chunk) |
 | 7 | `LM_HEAD` | Final RMSNorm → LM-head matvec → logits block → block-local top-K candidates | A block of vocab rows |
 | 8 | `SAMPLE` | Merge candidates → temperature → top-k → top-p → draw (Philox) → write token, set `finished` on stop token | 1 instruction, on 1 worker |
@@ -286,7 +286,7 @@ writes `hip/include/mk_isa.h` from it, and a unit test fails if the two disagree
 | `GATE_UP_SILU` | row_start | row_count | — | — | — | — | — |
 | `DOWN_RESID` | row_start | row_count | k_start | k_count | — | — | — |
 | `LM_HEAD` | row_start | row_count | block index | — | — | — | — |
-| `SAMPLE` | n_lm_blocks | — | — | — | — | — | — |
+| `SAMPLE` | n_lm_blocks | block_rows (LM_HEAD rows per block, to rescan `logits`) | — | — | — | — | — |
 
 Words 16–31 are reserved (zero). Pointers are **not** stored in instructions. The kernel gets
 one `MkParams` struct with device pointers, plus a per-layer `MkLayer` descriptor table. An
@@ -306,29 +306,34 @@ All buffers are allocated once by the host. Shapes for a model with `L` layers, 
 `D`, `H` query heads, `G` KV heads, head dim `d`, intermediate size `F`, vocab `V`, max context
 `T`.
 
-### Weights (read-only, pre-tiled at load time)
+### Weights (read-only, row-major; see D7)
 
 | Buffer | Logical shape | Stored as |
 |---|---|---|
-| `w_qkv[l]` | `[(H+2G)·d, D]` | rows pair-interleaved per q/k head; tiled `[row_block][k_tile][rows][k]` |
+| `w_qkv[l]` | `[(H+2G)·d, D]` | rows pair-interleaved per q/k head (a row permutation at load time), row-major |
 | `b_qkv[l]` | `[(H+2G)·d]` | fp16 (Qwen2.5 only), same row order |
 | `q_norm[l]`, `k_norm[l]` | `[d]` | fp16 (Qwen3 only) |
-| `w_o[l]` | `[D, H·d]` | tiled |
-| `w_gu[l]` | `[2F, D]` | gate and up rows **interleaved per row block**: `[F/rb][gate rb rows; up rb rows][D]` |
-| `w_down[l]` | `[D, F]` | tiled |
+| `w_o[l]` | `[D, H·d]` | row-major |
+| `w_gate[l]`, `w_up[l]` | `[F, D]` each | row-major, two separate matrices |
+| `w_down[l]` | `[D, F]` | row-major |
 | `ln1[l]`, `ln2[l]`, `ln_f` | `[D]` | fp16 |
 | `embedding` | `[V, D]` | fp16 (gathered one row per token) |
-| `lm_head` | `[V, D]` | tiled. May alias `embedding` when tied (Qwen2.5 small, Llama-3.2), with a separately tiled copy if tiling requires it (costs memory, not bandwidth) |
+| `lm_head` | `[V, D]` | row-major. Aliases `embedding` when tied (Qwen2.5 small, Llama-3.2): no copy needed |
 | `inv_freq` | `[d/2]` | fp32 |
 
 Quantized formats (Phase 6) add group-wise scale arrays next to each matrix. The
 `MkLayer` descriptor carries a `format` enum per matrix, so fp16, int8 and int4 layers can be
 mixed (for example, keeping the LM head at int8).
 
-**Tiling.** A *tile* is one contiguous `MK_PAGE_BYTES` chunk (default 8 KB) covering
-`rows × k_tile` elements of one row block. Contiguity means every tile is streamed with fully
-coalesced 16-byte loads (256 threads × 16 B = 4 KB per load instruction, 2 per tile). Row
-block sizes per matrix type are fixed by a `KernelLayout` shared by the loader and the scheduler.
+**Tiling (revised in Phase 4, deviation D7).** A *tile* is `MK_RPT` rows × `MK_KT` columns
+of the plain row-major matrix, filling one 8 KB page: `MK_KT` = wave × 8 halves (256 at
+wave32, 512 at wave64), `MK_RPT` = 8192 / (2 · `MK_KT`) (16 or 8). Each row segment is
+`MK_KT` × 2 B = 512 B (wave32) contiguous, so one wave loads it with one 16-byte load per
+lane: as coalesced as a pre-tiled layout, and the loader does not depend on the build's wave
+size. Partial tiles (ragged rows or K) are zero-filled in LDS, and the padding of the
+activation vector is zeroed, so no masking is needed in the dot product. The original plan
+(contiguous pre-tiled 8 KB blocks, gate/up interleaved) bought nothing measurable on paper and
+would have tied the file layout to the kernel build.
 
 ### Mutable state
 
@@ -569,6 +574,32 @@ checks they fit, and the host checks `MK_LDS_BYTES` against the device query (§
 - `SAMPLE` reuses the page ring for its candidate pool. It is always followed by `END`, so no
   tiles of a following instruction are in flight.
 
+**Ring rules as implemented (`hip/include/mk_stream.h`, mirrored by `RingModel` in
+`megakernel/kernel_ref.py`).**
+
+- Tile sequence number `w` lives in slot `w % P`. A load into register stage may be issued
+  only if `issued + 2 <= cons + P`: one page of slack beyond the tile being computed. With the
+  kernel's lazy commits (a stage is written to LDS only when it holds the tile about to be
+  consumed, or during the wait loop) the slack is not strictly needed; it keeps an eager-commit
+  variant safe, and the test suite shows the eager variant breaks without it.
+- Each step: issue (advance cursor) → commit the stage holding `cons` → issue again (no
+  advance) → barrier → compute on page `cons % P`.
+- The issue cursor runs at most **one instruction** ahead of the executing one (it decodes
+  `i+1`, never `i+2`), which keeps the per-worker state to two decoded `MkJob`s.
+- The wait loop alternates: issue, poll (thread 0, flag broadcast through LDS with a
+  double-buffered slot so one barrier per iteration suffices), commit every loaded stage. It
+  polls `MK_SPIN_POLLS` times per iteration when nothing is loading, once when loads are in
+  flight.
+- Attention tiles alternate K and V tiles of `TK = min(PAGE/(2d), 64)` keys over the cached
+  keys `[a, min(b, pos))`. Key `pos` is written by this launch's `QKV_ROPE`, so it is not
+  prefetched: the split that owns it loads it coherently after the wait.
+
+**Size limits the kernel imposes** (mirrored in `sched/config.py`, emitted into `mk_isa.h`,
+checked by `static_assert`): at most 512 output rows per instruction (the LDS result buffer),
+`hidden ≤ ACT_FP16_CAPACITY`, `head_dim ≤ 512` and a multiple of 8, `group_size ≤ 16`,
+`group_size × head_dim ≤ 1024`, `group_size × TK ≤ 512` (score buffer), at most
+`min(64, 512 / group_size)` attention splits, and `n_lm_blocks × K_b ≤ 6144` (SAMPLE pool).
+
 **Matvec inner loop (fp16).** Each wave owns a subset of the block's rows. Lanes stride along
 K, multiply with `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`, **verify availability on gfx11/12**)
 against the activation vector in LDS, and reduce with cross-lane shuffles (DPP), written for
@@ -578,16 +609,25 @@ LDS read.
 ## 13. Sampling on the GPU
 
 1. Each `LM_HEAD` block computes logits for `row_count` vocab rows (fp32). It writes them to
-   `logits` and keeps its **top `K_b` candidates** (value, index) in `cand`, using a bitonic
-   sort in LDS scratch.
+   `logits` and keeps its **top `K_b` candidates** (value desc, index asc) in `cand`, selected
+   with the same radix select as below. `K_b` defaults to 16 and is raised automatically when
+   the candidates could not otherwise hold `K_cap` values (`lm_candidates_needed`).
 2. `SAMPLE` (one worker, waits on `LM`):
-   - merges the `n_lm_blocks × K_b` candidates and selects the global **top `K_cap`**
-     (default 64) with a radix select;
-   - **exactness guard:** a block is *saturated* if its `K_b`-th candidate is still above the
-     global `K_cap`-th value. It may then hold further top-`K_cap` tokens that were not kept,
-     so `SAMPLE` rescans those blocks' rows in `logits`. The result is always the exact top-`K_cap`;
+   - loads the `n_lm_blocks × K_b` candidates into the page ring as (order-preserving
+     uint32 key, index) pairs and finds the `K_cap`-th largest key `thr0` with a 4-pass
+     8-bit radix select (one wave owns the 256 histogram bins);
+   - **exactness guard:** a block is *saturated* if its last kept candidate is strictly
+     above `thr0` and it has more rows than `K_b`. It may then hide further top-`K_cap`
+     tokens. At most `(K_cap-1)/K_b` blocks can be saturated (3 with the defaults). The pool
+     is compacted in place (order-preserving, ballot + popcount ranks) to the candidates
+     `≥ thr0` of unsaturated blocks, then every row `≥ thr0` of each saturated block is
+     appended from `logits`. A final radix select + rank sort gives the exact top-`K_cap`,
+     sorted by (value desc, index asc). Only exactly equal logits at the `K_cap`-th value can
+     be chosen differently from a global sort;
    - applies temperature, then top-k (`k ≤ K_cap`), then softmax over the survivors, then
-     top-p, then draws a uniform number from **Philox4x32-10** keyed by `(seed, step)`;
+     top-p (the smallest prefix whose mass reaches `top_p`, as HF), then draws
+     `u = (x >> 8) · 2⁻²⁴` from **Philox4x32-10** with counter `(step, 0, 0, 0)` and key
+     `(seed_lo, seed_hi)`, and picks by inverse CDF;
    - `temperature == 0` → argmax (exact);
    - writes `token_ring[step+1]`, and sets `state->finished` if the token is a stop token (the
      stop-id list lives in `MkParams`).
@@ -682,6 +722,11 @@ design assumes `H·d = D`.
 | D4 | Split-K atomics are non-deterministic | `deterministic=True` schedule option. Tests use tolerances. |
 | D5 | Prefill via repeated decode (default) | Slow for long prompts. A torch prefill path is provided; a dedicated prefill kernel is on the roadmap. |
 | D6 | fp32 residual stream | Slightly *more* accurate than HF fp16/bf16. The reference mirrors it, and HF comparisons use tolerances. |
+| D7 | Weights stay row-major (no pre-tiling); gate and up are separate matrices | Each tile row is 512 B contiguous, as coalesced as pre-tiled storage, and the file layout does not depend on the kernel build (§7). |
+| D8 | ≤ 512 output rows per instruction | LDS result buffer. More, smaller LM-head blocks for 150k vocabularies (297 blocks). Simulated effect: within ±2% efficiency (docs/SIMULATOR.md). |
+| D9 | Ties at the `K_cap`-th logit | May resolve differently from a global (value, index) sort when exactly equal logits straddle a block's `K_b` boundary. |
+| D10 | Prefill (`sample_mode = SKIP`) still runs `LM_HEAD` | Wasted bandwidth per prompt token. Phase 5 builds a second program without `LM_HEAD`/`SAMPLE` for prefill. |
+| D11 | RMSNorm output and SiLU(gate)·up are rounded to fp16 before the next matvec | Same as HF fp16 inference; differs from an fp32 reference by fp16 rounding only. |
 
 **Top risks, also carried in STATUS.md:**
 

@@ -177,6 +177,8 @@ def accesses(ins: Instruction, dims: ModelDims, parity: int) -> List[Access]:
 
     elif op == Op.SAMPLE:
         n = a["n_blocks"]
+        _check(n > 0 and a.get("block_rows", 0) > 0 and (n - 1) * a["block_rows"] < dims.vocab <= n * a["block_rows"],
+               ins, "n_blocks/block_rows do not tile the vocabulary")
         out.append(Access("cand", ((0, n),), Mode.READ, layer=L - 1))
         out.append(Access("logits", ((0, dims.vocab),), Mode.READ, layer=L - 1))  # saturated rescan
         out.append(Access("token", ((0, 1),), Mode.WRITE, layer=L - 1))

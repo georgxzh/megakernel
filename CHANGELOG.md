@@ -4,6 +4,20 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-12 — Phase 4: HIP kernels (UNTESTED ON GPU)
+- Added `hip/`: persistent interpreter `mk_megakernel`, fp16 fused instructions (QKV+RoPE,
+  split attention + reduce, O-proj, gate/up+SiLU, down, LM head, sampling), counter protocol,
+  LDS page ring with cross-instruction prefetch, radix-select top-K, Philox4x32-10, host C
+  API, CMake + Makefile for gfx1100/gfx1201, `hip/README.md`. Nothing compiled or run.
+- Added `tools/gen_isa_header.py` (generates `hip/include/mk_isa.h` from `isa.py`).
+- Added `megakernel/kernel_ref.py` (Python mirrors of the device algorithms) and 29 tests
+  (`test_isa_header.py`, `test_kernel_logic.py`). 84 total, all passing.
+- Scheduler: kernel size limits (≤ 512 rows per instruction, head/group limits, SAMPLE pool),
+  SAMPLE takes `block_rows`, `lm_candidates` is auto-sized. Simulated tables regenerated.
+- DESIGN.md: deviations D7–D11 (row-major weights, row cap, tie handling, prefill LM head,
+  fp16 rounding points), ring rules, revised SAMPLE algorithm.
+- Added `docs/SETUP_LATER.md` (stub; completed in Phase 9).
+
 ### 2026-12-12 — Phase 3: simulator
 - Added `megakernel/isa.py` (instruction format), `megakernel/sched/` (graph, cost model,
   schedulers, validator) and `megakernel/sim/` (interleaving + timed engines, race and
