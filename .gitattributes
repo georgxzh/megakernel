@@ -1,0 +1,21 @@
+# Normalize all text to LF in the repository and in working copies, so shell scripts,
+# HIP sources and Python run unchanged on Linux / WSL2.
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.py      text eol=lf
+*.hip     text eol=lf
+*.h       text eol=lf
+*.hpp     text eol=lf
+*.cpp     text eol=lf
+*.md      text eol=lf
+*.toml    text eol=lf
+*.txt     text eol=lf
+CMakeLists.txt text eol=lf
+Makefile  text eol=lf
+
+# Binary formats (should never be committed, but mark them just in case)
+*.safetensors binary
+*.gguf        binary
+*.bin         binary
+*.png         binary
