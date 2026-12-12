@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# HIP / C++ build outputs
+*.o
+*.so
+*.a
+*.hsaco
+*.co
+*.bc
+*.ll
+hip/build/
+cmake-build-*/
+
+# Model weights and caches (never commit)
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+models/
+weights/
+hf_cache/
+
+# Benchmark / profiling outputs
+bench/results/
+*.trace.json
+*.rocprof*
+timeline_*.json
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local secrets
+.env
+.env.*
