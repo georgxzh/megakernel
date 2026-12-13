@@ -235,7 +235,9 @@ that protocol (fences, cache bits, atomics) is not.
 - No ROCm, hipcc, PyTorch or GPU tooling checked or installed (by design).
 - 2026-12-12 read-only `where` checks: `hipcc` not found, `make` not found, CMake present
   (`C:\Program Files\CMake`). Recorded in docs/SETUP_LATER.md.
-- GitHub remote: `github.com/georgxzh/megakernel` (private). Note: `gh auth status` showed
+- GitHub remote: `github.com/georgxzh/megakernel`. **Visibility: public since creation**
+  (GitHub event log: made public at 2026-12-12 04:39:49 UTC, the moment it was created,
+  although the instruction was to ask before making it public; found on 2026-12-13). Note: `gh auth status` showed
   `georgexu1118-ctrl` as the active account, but the repo was created under `georgxzh`.
 
 ## Open questions
@@ -371,7 +373,8 @@ the first ladder step (docs/SETUP_LATER.md §4) or check that shows the problem.
   - Python 3.8+ does not search PATH for the DLL's dependencies;
   - SETUP_LATER pointed at `hip/build/`, but the build writes to `build/`.
 - Added as a risk: fp16 range of activations on real models (risk 6), with a CPU check.
-- The repository is still **private**. Making it public is your decision.
+- Found at the end of Phase 9: the repository has been **public since it was created**,
+  not private as these notes said. Whether it stays public is your decision.
 
 ## Phase 8 notes
 - Done: divergence diagnostics, GPU ladder (emulator-checkable), timeline capture/analysis/
