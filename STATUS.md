@@ -243,6 +243,7 @@ that protocol (fences, cache bits, atomics) is not.
 
 ## Open questions
 - Which Radeon card is the target? Defaulting to gfx1100 (RX 7900 XTX) until told otherwise.
+- Should the repo live under a different GitHub account?
 
 ## Design decisions awaiting hardware validation
 - Epoch counters instead of per-step resets (DESIGN §8, D2).
