@@ -237,12 +237,12 @@ that protocol (fences, cache bits, atomics) is not.
   (`C:\Program Files\CMake`). Recorded in docs/SETUP_LATER.md.
 - GitHub remote: `github.com/georgxzh/megakernel`. **Visibility: public since creation**
   (GitHub event log: made public at 2026-12-12 04:39:49 UTC, the moment it was created,
-  although the instruction was to ask before making it public; found on 2026-12-13). Note: `gh auth status` showed
+  although the instruction was to ask before making it public; found on 2026-12-13). You
+  decided on 2026-12-13 to keep it public. Note: `gh auth status` showed
   `georgexu1118-ctrl` as the active account, but the repo was created under `georgxzh`.
 
 ## Open questions
 - Which Radeon card is the target? Defaulting to gfx1100 (RX 7900 XTX) until told otherwise.
-- Should the repo live under a different GitHub account?
 
 ## Design decisions awaiting hardware validation
 - Epoch counters instead of per-step resets (DESIGN §8, D2).
@@ -374,7 +374,7 @@ the first ladder step (docs/SETUP_LATER.md §4) or check that shows the problem.
   - SETUP_LATER pointed at `hip/build/`, but the build writes to `build/`.
 - Added as a risk: fp16 range of activations on real models (risk 6), with a CPU check.
 - Found at the end of Phase 9: the repository has been **public since it was created**,
-  not private as these notes said. Whether it stays public is your decision.
+  not private as these notes said. You decided to keep it public (2026-12-13).
 
 ## Phase 8 notes
 - Done: divergence diagnostics, GPU ladder (emulator-checkable), timeline capture/analysis/
