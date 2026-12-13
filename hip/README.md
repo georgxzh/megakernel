@@ -59,7 +59,7 @@ consumed exactly the tiles its stream announced.
 3. **Build info:** `mk_build_info_host` and `mk_build_info_device` agree, the device wave
    probe matches `MK_WAVE_SIZE`, `static_shared_bytes <= shared_mem_per_block`, and
    `max_active_blocks_per_cu >= 1`.
-4. Then the test ladder of docs/SETUP_LATER.md (single op vs PyTorch, one layer, full token).
+4. Then the bring-up ladder: `python tools/gpu_ladder.py` (docs/SETUP_LATER.md §4).
 
 ## Deviations from DESIGN.md made while writing the code
 

@@ -1,6 +1,6 @@
 # STATUS
 
-**Current phase:** Phase 8 (GPU test ladder, divergence diagnostics, benchmark script vs llama.cpp, timeline tool) complete: written, and tested only with the emulator in place of the GPU. GPU code: written, **never compiled or run**. Next: Phase 9 (SETUP_LATER, README, MIT license, final top risks).
+**Current phase:** Phase 9 (setup guide, README, MIT license, final top risks) complete. **All nine phases are done.** GPU code: written, **never compiled or run**. Next: your first GPU session, following docs/SETUP_LATER.md; the top risks are at the end of this file.
 
 ## What exists
 - `docs/DESIGN.md`: architecture (mermaid), NVIDIA→AMD terminology, persistent kernel and
@@ -86,7 +86,7 @@
   - Emulator: synthetic RECORD_TIMING stamps (`SYNTH_TICKS`, 100 MHz, 5 µs launch gap).
 
 ## Tested (pure Python, run locally with `python -m unittest discover -s tests/unit -t .`)
-All 204 unit tests pass on Python 3.14.6 (~60 s); 1 more (real socket) is opt-in, and the
+All 206 unit tests pass on Python 3.14.6 (~60 s); 1 more (real socket) is opt-in, and the
 9 GPU-ladder tests in `tests/gpu/` skip unless `MK_GPU_TESTS=1` or `MK_LADDER_DUT=emu` (all
 pass with the emulator as the DUT). `MK_SLOW_TESTS=1` additionally runs every
 real model through the simulator (passes).
@@ -212,6 +212,11 @@ that protocol (fences, cache bits, atomics) is not.
   algorithms, not the HIP code itself: a transcription error between the two is not caught.
 - Not mirrored in Python at all: the matvec inner loop and its fp16 dot products, the
   coherent-load / fence / atomic implementation, LDS bank behaviour, the host C API.
+- Phase 9 additions:
+  - the `MK_EXPORT` macro on the C API, needed for a Windows DLL (never compiled);
+  - `os.add_dll_directory` for the HIP runtime DLLs, and the `build/Release/` search path
+    (never run on Windows with the HIP SDK; `windows_dll_dirs` is unit-tested);
+  - `torch_ref.fp16_range_report` (no torch here).
 - Phase 8 tools on hardware:
   - `HipDevice` has never run a ladder step.
   - The timeline has never read a real `wall_clock64` (shared-clock assumption, verify).
@@ -243,19 +248,130 @@ that protocol (fences, cache bits, atomics) is not.
 - On-GPU sampling limited to top-64 candidates (DESIGN §13, D1).
 - Store-or-add rule for split-K partials, and the `nondelay` scheduler policy (DESIGN §5, §11).
 
-## Top risks (first GPU run)
-See DESIGN.md §18 (R1–R4); the final list will be expanded in Phase 9. Specific to the
-Phase 4 code, most likely to break first:
-1. **Compile errors** (never compiled): `_Float16`/`__half` mixing, builtin availability
-   (`__builtin_amdgcn_fdot2`, `__builtin_amdgcn_fence`, `wall_clock64`), template code.
-2. **Coherence of in-kernel data** (R2): the agent-scope relaxed atomic loads must bypass the
-   non-coherent L0/GL1 caches; check the ISA (hip/README.md checklist).
-3. **LDS over budget or occupancy 0**: `MkLds` is near 64 KB; any growth makes the launch fail
-   (the host checks `max_active_blocks_per_cu`).
-4. **Register spills** in the ring (two `MkJob`s plus two register stages per thread).
-5. **Wave64 build** (`MK_WAVE64`): written for both widths, but only the wave32 path is
-   the default; reductions and ballots differ.
-6. **SAMPLE edge cases**: many ties at the 64th logit, or `top_p` with NaN logits.
+## Top risks: most likely to break on the first real GPU run
+
+Ranked by how likely each is to break, and how early it will show up. "Caught by" names
+the first ladder step (docs/SETUP_LATER.md §4) or check that shows the problem. DESIGN.md
+§18 has the design-level risks R1–R4 these refine.
+
+1. **Compile errors (certain).** Not one line of `hip/` has met a compiler. Likely spots:
+   - `_Float16` / `__half` / `half2` mixing, and vector types passed to
+     `__builtin_amdgcn_fdot2` (its exact signature);
+   - `__builtin_amdgcn_fence(…, "agent")`, `__hip_atomic_*` and `wall_clock64()` availability;
+   - templates and lambdas in `mk_matvec.h` / `mk_stream.h`;
+   - `MK_WAVE64` code paths;
+   - differences in the Windows HIP SDK headers.
+
+   Caught by: the build. Fix in `hip/`, then rerun the unit tests and
+   `gen_isa_header --check`.
+2. **Loading the library / ABI.**
+   - Struct layouts are checked at load (`check_build_info`, from both the host and device
+     passes), so a mismatch fails loudly.
+   - Never exercised: the ctypes signatures, and pinned-memory and stream handles passed as
+     `void*`.
+   - On Windows: the `MK_EXPORT` macro (added in Phase 9, never compiled);
+     `os.add_dll_directory` for `amdhip64*.dll` (from `HIP_PATH`); the `build/Release/`
+     location.
+
+   Caught by: `library`.
+3. **Residency and the worker count (R1).** Things that would break it:
+   - `hipLaunchCooperativeKernel` may be refused on consumer cards or on Windows;
+   - `multiProcessorCount` may count WGPs rather than CUs under `-mcumode`;
+   - `MkLds` is close to 64 KB, so any growth gives occupancy 0;
+   - a display compositor may hold CUs.
+
+   Symptom: a launch error or TIMEOUT on the first launch. Caught by: `library` and
+   `smoke`. Mitigation: `--workers N` lower, and the occupancy check.
+4. **Memory ordering and coherence of data produced inside the kernel (R2).** The protocol
+   is proven in simulation. The GPU implementation is only as good as these, all unverified:
+   - coherent loads that bypass L0 / GL1 (`glc dlc` on gfx11, scope bits on gfx12);
+   - the acquire fence emitting the cache invalidations;
+   - release ordering of the counter `atomic_add`.
+
+   Symptom: rare, non-reproducible wrong values, not crashes. Caught by: `determinism`
+   (3 × 512 tokens bit-identical) and `workers`. First check the ISA checklist in
+   hip/README.md.
+5. **Split-K fp32 atomics and store-or-add.**
+   - `-munsafe-fp-atomics` must give a hardware `global_atomic_add_f32`, not a CAS loop
+     (slow) or a non-atomic add (wrong).
+   - The parity buffers zeroed in the previous launch must be visible: this relies on
+     launch boundaries flushing caches.
+
+   Caught by: `one_layer` (stage `mid` / `out`) and `determinism`.
+6. **fp16 range on real models.** The residual stream is fp32, but the RMSNorm outputs and
+   SiLU(gate)·up are rounded to fp16 (D11). Qwen2.5 in particular is reported to misbehave
+   in fp16 inference **(verify)**. If any activation exceeds 65504, the kernel produces inf,
+   then NaN logits.
+   - Bf16 weights beyond the fp16 range saturate on load. The loader counts these.
+   - The tiny test models cannot show any of this.
+
+   Caught by: `real_model`. It can be checked on a CPU first with
+   `torch_ref.fp16_range_report` (SETUP_LATER §6.5). A fix needs a bf16 or scaled
+   intermediate (a code change).
+7. **The spin timeout itself.**
+   - The timeout is computed from `hipDeviceAttributeWallClockRate`. If that rate or
+     `wall_clock64`'s behaviour is wrong, the timeout fires falsely (spurious TIMEOUT under
+     clock changes or preemption) or never (a real hang).
+   - On Windows a real hang becomes a TDR GPU reset.
+
+   Caught by: `errors` (which corrupts a wait count on purpose) and `smoke`.
+8. **Host async pipeline.**
+   - With `max_inflight=2`, launch *n+1* is queued before token *n* is read back.
+   - The asynchronous read-backs into pinned memory, event ordering on a non-blocking
+     stream, and the early exit after a stop token are tested only against the emulator,
+     which is synchronous.
+
+   Symptom: duplicated, skipped or stale tokens, or a stop token not honoured. Caught by:
+   `determinism` (uses `max_inflight=2`) and `tiny_models`.
+9. **Register pressure and the LDS ring.**
+   - Spills (`scratch_` in the ISA, `local_size_bytes > 0`) in the interpreter loop.
+   - A wrong `s_waitcnt` that serializes the two-stage ring (`vmcnt(0)`).
+   - Quantized pages that hold 30 / 56 rows (D14).
+
+   These cost speed, not correctness, unless the tile-stream bookkeeping is wrong. A debug
+   build (`DEBUG=1`) checks that bookkeeping. Caught by: the ISA checklist and
+   `tools/timeline.py`.
+10. **SAMPLE and the LM head on real vocabularies.**
+    - Tested only through Python mirrors (`kernel_ref.py`): ties at the 64th logit, NaN
+      logits, `top_p` edge cases, the saturated-block rescan with 151936 / 128256-row
+      vocabularies, Philox bit-exactness.
+    - The emulator uses the same algorithms, so a transcription error in HIP is not caught
+      before the GPU.
+
+    Caught by: `smoke` (token equals the emulator's), `tiny_models`, `real_model`.
+11. **Real artifacts never seen** (not GPU-specific, but they break first contact with real
+    models):
+    - the tokenizer against HF `tokenizers`;
+    - chat formats against `apply_chat_template`;
+    - the llama q/k un-permutation in GGUF files;
+    - YaRN against `transformers`;
+    - `llama-bench` JSON field names.
+
+    Caught by: the SETUP_LATER §5–§7 checks.
+12. **Performance below the estimates.** Not a breakage, but likely. The cost model, the
+    overhead parameters and the GPU specs are guesses. Other possible causes:
+    - RDNA has no async global→LDS copy, and one instruction of lookahead may not hide the
+      waits;
+    - counter polling and atomics contend;
+    - prefill is one launch per prompt token (D5), so TTFT is poor for long prompts.
+
+    Measure with `tools/bench.py` and `tools/timeline.py` before drawing conclusions. No
+    number in this repository is a measurement.
+
+## Phase 9 notes
+- Done:
+  - docs/SETUP_LATER.md rewritten as the complete ordered guide: platform choice, Python
+    packages in a project venv, build, ladder, models and GGUF, HF checks, benchmark,
+    opt-in tests, what to record afterwards;
+  - README pass;
+  - MIT LICENSE (copyright "the megakernel contributors": change it if you want your name);
+  - final ranked top risks (above).
+- Found while reviewing for the first run, and fixed in code (untested):
+  - the C API was not exported from a Windows DLL;
+  - Python 3.8+ does not search PATH for the DLL's dependencies;
+  - SETUP_LATER pointed at `hip/build/`, but the build writes to `build/`.
+- Added as a risk: fp16 range of activations on real models (risk 6), with a CPU check.
+- The repository is still **private**. Making it public is your decision.
 
 ## Phase 8 notes
 - Done: divergence diagnostics, GPU ladder (emulator-checkable), timeline capture/analysis/

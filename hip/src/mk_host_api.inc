@@ -26,21 +26,29 @@ static int mk_fail(hipError_t e, const char* what) {
     if (_e != hipSuccess) return mk_fail(_e, #call);  \
   } while (0)
 
+// Exported symbols. Linux: default visibility. Windows: a DLL exports nothing unless asked,
+// and ctypes would find none of the functions below.
+#if defined(_WIN32)
+#define MK_EXPORT __declspec(dllexport)
+#else
+#define MK_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
-int mk_api_version(void) { return 1; }
+MK_EXPORT int mk_api_version(void) { return 1; }
 
-const char* mk_last_error(void) { return g_mk_err; }
+MK_EXPORT const char* mk_last_error(void) { return g_mk_err; }
 
 // Compile-time constants as seen by the HOST compilation pass.
-int mk_build_info_host(MkBuildInfo* out) {
+MK_EXPORT int mk_build_info_host(MkBuildInfo* out) {
   if (!out) return MK_E_BAD_ARG;
   mk_fill_build_info(out);
   return 0;
 }
 
 // The same constants as seen by the DEVICE pass, plus the wave size the hardware runs.
-int mk_build_info_device(int device, MkBuildInfo* out, int32_t* wave_probe) {
+MK_EXPORT int mk_build_info_device(int device, MkBuildInfo* out, int32_t* wave_probe) {
   if (!out || !wave_probe) return MK_E_BAD_ARG;
   MK_HIP(hipSetDevice(device));
   MkBuildInfo* d_info = nullptr;
@@ -58,7 +66,7 @@ int mk_build_info_device(int device, MkBuildInfo* out, int32_t* wave_probe) {
 }
 
 // Everything the host needs to check the occupancy conditions O1-O8 (DESIGN §4, §15).
-int mk_device_info(int device, MkDeviceInfo* out) {
+MK_EXPORT int mk_device_info(int device, MkDeviceInfo* out) {
   if (!out) return MK_E_BAD_ARG;
   memset(out, 0, sizeof(*out));
   MK_HIP(hipSetDevice(device));
@@ -91,7 +99,7 @@ int mk_device_info(int device, MkDeviceInfo* out) {
 }
 
 // Largest grid that can be co-resident (condition O1).
-int mk_max_workers(int device, int* out) {
+MK_EXPORT int mk_max_workers(int device, int* out) {
   if (!out) return MK_E_BAD_ARG;
   MK_HIP(hipSetDevice(device));
   hipDeviceProp_t prop;
@@ -104,7 +112,7 @@ int mk_max_workers(int device, int* out) {
 
 // Enqueue one token. `params` is copied into the kernel arguments, so the caller may reuse
 // the struct for the next launch right away. `stream` is a hipStream_t (NULL = default).
-int mk_launch(const MkParams* params, uint32_t num_workers, void* stream) {
+MK_EXPORT int mk_launch(const MkParams* params, uint32_t num_workers, void* stream) {
   if (!params || num_workers == 0u || params->num_workers != num_workers) {
     snprintf(g_mk_err, sizeof(g_mk_err), "mk_launch: bad arguments");
     return MK_E_BAD_ARG;
@@ -135,29 +143,29 @@ int mk_launch(const MkParams* params, uint32_t num_workers, void* stream) {
 }
 
 // ---- thin memory / stream helpers ----
-int mk_set_device(int device) { MK_HIP(hipSetDevice(device)); return 0; }
-int mk_malloc(void** ptr, size_t bytes) { MK_HIP(hipMalloc(ptr, bytes)); return 0; }
-int mk_free(void* ptr) { MK_HIP(hipFree(ptr)); return 0; }
-int mk_host_alloc_pinned(void** ptr, size_t bytes) { MK_HIP(hipHostMalloc(ptr, bytes, hipHostMallocDefault)); return 0; }
-int mk_host_free_pinned(void* ptr) { MK_HIP(hipHostFree(ptr)); return 0; }
-int mk_memcpy_htod(void* dst, const void* src, size_t bytes) { MK_HIP(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice)); return 0; }
-int mk_memcpy_dtoh(void* dst, const void* src, size_t bytes) { MK_HIP(hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost)); return 0; }
-int mk_memcpy_dtoh_async(void* dst, const void* src, size_t bytes, void* stream) {
+MK_EXPORT int mk_set_device(int device) { MK_HIP(hipSetDevice(device)); return 0; }
+MK_EXPORT int mk_malloc(void** ptr, size_t bytes) { MK_HIP(hipMalloc(ptr, bytes)); return 0; }
+MK_EXPORT int mk_free(void* ptr) { MK_HIP(hipFree(ptr)); return 0; }
+MK_EXPORT int mk_host_alloc_pinned(void** ptr, size_t bytes) { MK_HIP(hipHostMalloc(ptr, bytes, hipHostMallocDefault)); return 0; }
+MK_EXPORT int mk_host_free_pinned(void* ptr) { MK_HIP(hipHostFree(ptr)); return 0; }
+MK_EXPORT int mk_memcpy_htod(void* dst, const void* src, size_t bytes) { MK_HIP(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice)); return 0; }
+MK_EXPORT int mk_memcpy_dtoh(void* dst, const void* src, size_t bytes) { MK_HIP(hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost)); return 0; }
+MK_EXPORT int mk_memcpy_dtoh_async(void* dst, const void* src, size_t bytes, void* stream) {
   MK_HIP(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, (hipStream_t)stream));
   return 0;
 }
-int mk_memset(void* dst, int value, size_t bytes) { MK_HIP(hipMemset(dst, value, bytes)); return 0; }
-int mk_memset_async(void* dst, int value, size_t bytes, void* stream) {
+MK_EXPORT int mk_memset(void* dst, int value, size_t bytes) { MK_HIP(hipMemset(dst, value, bytes)); return 0; }
+MK_EXPORT int mk_memset_async(void* dst, int value, size_t bytes, void* stream) {
   MK_HIP(hipMemsetAsync(dst, value, bytes, (hipStream_t)stream));
   return 0;
 }
-int mk_stream_create(void** stream) { MK_HIP(hipStreamCreateWithFlags((hipStream_t*)stream, hipStreamNonBlocking)); return 0; }
-int mk_stream_destroy(void* stream) { MK_HIP(hipStreamDestroy((hipStream_t)stream)); return 0; }
-int mk_stream_synchronize(void* stream) { MK_HIP(hipStreamSynchronize((hipStream_t)stream)); return 0; }
-int mk_event_create(void** ev) { MK_HIP(hipEventCreateWithFlags((hipEvent_t*)ev, hipEventDisableTiming)); return 0; }
-int mk_event_destroy(void* ev) { MK_HIP(hipEventDestroy((hipEvent_t)ev)); return 0; }
-int mk_event_record(void* ev, void* stream) { MK_HIP(hipEventRecord((hipEvent_t)ev, (hipStream_t)stream)); return 0; }
-int mk_event_synchronize(void* ev) { MK_HIP(hipEventSynchronize((hipEvent_t)ev)); return 0; }
-int mk_device_synchronize(void) { MK_HIP(hipDeviceSynchronize()); return 0; }
+MK_EXPORT int mk_stream_create(void** stream) { MK_HIP(hipStreamCreateWithFlags((hipStream_t*)stream, hipStreamNonBlocking)); return 0; }
+MK_EXPORT int mk_stream_destroy(void* stream) { MK_HIP(hipStreamDestroy((hipStream_t)stream)); return 0; }
+MK_EXPORT int mk_stream_synchronize(void* stream) { MK_HIP(hipStreamSynchronize((hipStream_t)stream)); return 0; }
+MK_EXPORT int mk_event_create(void** ev) { MK_HIP(hipEventCreateWithFlags((hipEvent_t*)ev, hipEventDisableTiming)); return 0; }
+MK_EXPORT int mk_event_destroy(void* ev) { MK_HIP(hipEventDestroy((hipEvent_t)ev)); return 0; }
+MK_EXPORT int mk_event_record(void* ev, void* stream) { MK_HIP(hipEventRecord((hipEvent_t)ev, (hipStream_t)stream)); return 0; }
+MK_EXPORT int mk_event_synchronize(void* ev) { MK_HIP(hipEventSynchronize((hipEvent_t)ev)); return 0; }
+MK_EXPORT int mk_device_synchronize(void) { MK_HIP(hipDeviceSynchronize()); return 0; }
 
 }  // extern "C"

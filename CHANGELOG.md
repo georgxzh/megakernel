@@ -4,6 +4,21 @@ All notable changes to this project. Dates are YYYY-MM-DD.
 
 ## [Unreleased]
 
+### 2026-12-13 — Phase 9: setup guide, README, license, top risks
+- docs/SETUP_LATER.md: the complete ordered guide for the first GPU session (platform
+  choice, venv, build, bring-up ladder, models and GGUF, HF checks, fp16 range check,
+  benchmark, opt-in tests, what to record).
+- README: running-on-a-GPU section, license, layout. hip/README points at the ladder.
+- LICENSE (MIT).
+- STATUS: final ranked list of 12 top risks, each with the check that catches it.
+- Windows fixes (untested): `MK_EXPORT` on every C API function; `os.add_dll_directory` for
+  the HIP runtime from `HIP_PATH` / `ROCM_PATH`; `find_library` also looks in
+  `build/Release/` and `build/RelWithDebInfo/`. Fixed the library path in SETUP_LATER.
+- `torch_ref.fp16_range_report`: per-layer maxima of the kernel's fp16 buffers on a real
+  model, on a CPU (untested, no torch).
+- Tests: `TestHipBindingStatic` (2): every C API function is exported and bound, and the
+  DLL directory list. 206 unit tests pass.
+
 ### 2026-12-12 — Phase 8: GPU test ladder, diagnostics, benchmark and timeline tools (not run on GPU)
 - Added `megakernel/diag.py`: teacher-forced, layer-by-layer comparison of two engines that
   names the first divergent position / layer / stage (k, v, mid, out, logits).

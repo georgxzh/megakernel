@@ -40,12 +40,37 @@ def find_library(path: Optional[str] = None) -> str:
     if os.environ.get("MEGAKERNEL_LIB"):
         cands.append(os.environ["MEGAKERNEL_LIB"])
     names = ["megakernel.dll", "libmegakernel.dll"] if sys.platform == "win32" else ["libmegakernel.so"]
-    cands += [os.path.join(_ROOT, "build", n) for n in names]
+    # build/ at the repository root (Makefile, single-config CMake); multi-config CMake
+    # generators (Visual Studio) put the DLL one level deeper.
+    cands += [os.path.join(_ROOT, "build", sub, n) for sub in ("", "Release", "RelWithDebInfo") for n in names]
     for c in cands:
         if c and os.path.isfile(c):
             return c
     raise FileNotFoundError("libmegakernel not found; build hip/ first (see hip/README.md) or set MEGAKERNEL_LIB. "
                             f"Looked in: {', '.join(c for c in cands if c)}")
+
+
+_DLL_DIR_HANDLES: List[object] = []
+
+
+def windows_dll_dirs(lib_path: str, environ=None) -> List[str]:
+    """Directories the library's own DLL dependencies (amdhip64*.dll) may live in. Since
+    Python 3.8, Windows does not search PATH for a DLL's dependencies, so they are added for
+    this process only (os.add_dll_directory). UNTESTED on a machine with the HIP SDK."""
+    env = os.environ if environ is None else environ
+    dirs = [os.path.dirname(os.path.abspath(lib_path))]
+    for var in ("HIP_PATH", "ROCM_PATH"):
+        if env.get(var):
+            dirs.append(os.path.join(env[var], "bin"))
+    return [d for i, d in enumerate(dirs) if d not in dirs[:i]]
+
+
+def _add_windows_dll_dirs(lib_path: str):
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    for d in windows_dll_dirs(lib_path):
+        if os.path.isdir(d):
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
 
 
 def expected_constants() -> dict:
@@ -62,6 +87,7 @@ def expected_constants() -> dict:
 class HipLibrary:
     def __init__(self, path: Optional[str] = None):
         self.path = find_library(path)
+        _add_windows_dll_dirs(self.path)
         lib = C.CDLL(self.path)
         self.lib = lib
         vp, sz, i32, u32 = C.c_void_p, C.c_size_t, C.c_int, C.c_uint32

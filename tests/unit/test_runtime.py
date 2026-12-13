@@ -444,5 +444,32 @@ class TestEngineEmulated(unittest.TestCase):
             list(eng.generate([4, 5, 6], 2, SamplingParams(greedy=True), stop_ids=[]))
 
 
+class TestHipBindingStatic(unittest.TestCase):
+    """What can be checked about the HIP binding without loading a library."""
+
+    def test_c_api_exports_match_the_binding(self):
+        import megakernel.runtime.hip as H
+
+        with open(os.path.join(ROOT, "hip", "src", "mk_host_api.inc"), encoding="utf-8") as fh:
+            src = fh.read()
+        body = src[src.index('extern "C" {'):src.index('}  // extern "C"')]
+        defined = set(re.findall(r"(?m)^(?:MK_EXPORT )?(?:int|const char\*) (mk_\w+)\(", body))
+        exported = set(re.findall(r"(?m)^MK_EXPORT (?:int|const char\*) (mk_\w+)\(", body))
+        self.assertEqual(defined, exported, "every C API function needs MK_EXPORT (Windows DLL)")
+        with open(H.__file__, encoding="utf-8") as fh:
+            bound = set(re.findall(r'"(mk_\w+)": \(', fh.read()))
+        self.assertEqual(bound, exported)
+
+    def test_windows_dll_dirs(self):
+        from megakernel.runtime.hip import windows_dll_dirs
+
+        lib = os.path.join(ROOT, "build", "megakernel.dll")
+        env = {"HIP_PATH": os.path.join("C:", os.sep, "AMD", "ROCm", "6.1")}
+        self.assertEqual(windows_dll_dirs(lib, env), [os.path.join(ROOT, "build"), os.path.join(env["HIP_PATH"], "bin")])
+        self.assertEqual(windows_dll_dirs(lib, {}), [os.path.join(ROOT, "build")])
+        env2 = {"HIP_PATH": "X", "ROCM_PATH": "X"}
+        self.assertEqual(len(windows_dll_dirs(lib, env2)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

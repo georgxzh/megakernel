@@ -106,6 +106,7 @@ class TorchReference:
                     L.update(qn=ld(n.q_norm), kn=ld(n.k_norm))
                 self.layers.append(L)
         self.inv_freq = torch.tensor(self.mc.inv_freq(), dtype=torch.float32, device=self.device)
+        self.range_stats: Optional[List[Tuple[int, float, float, float, float]]] = None
         self.reset()
 
     def reset(self):
@@ -178,7 +179,11 @@ class TorchReference:
             n2 = self._rms(x, L["ln2"])
             g, u = self._mm(n2, L["gate"]), self._mm(n2, L["up"])
             if self.numerics == "kernel":
-                hdn = (torch.nn.functional.silu(g) * u).half()  # one rounding (mk_op_gate_up)
+                h32 = torch.nn.functional.silu(g) * u
+                if self.range_stats is not None:  # fp16 range check (fp16_range_report)
+                    self.range_stats.append((li, float(h32.abs().max()), float(n1.abs().max()),
+                                             float(n2.abs().max()), float(x.abs().max())))
+                hdn = h32.half()  # one rounding (mk_op_gate_up)
             else:
                 hdn = torch.nn.functional.silu(g.half()) * u.half()
             dn = self._mm(hdn, L["down"])
@@ -208,6 +213,33 @@ class TorchReference:
         """K (RoPE applied) and V of ``layer`` as [G, pos, d] fp16: the kernel's cache layout
         ``[L][G][max_ctx][d]`` restricted to one layer (for a torch prefill path)."""
         return self.k[layer], self.v[layer]
+
+
+FP16_MAX = 65504.0
+
+
+def fp16_range_report(model_dir: str, tokens: Sequence[int], device: str = "cpu",
+                      quant: Optional[QuantConfig] = None) -> Dict[str, object]:
+    """Does this model's activations fit the kernel's fp16 buffers? (top risk: fp16 range).
+
+    The kernel keeps the residual stream in fp32, but rounds the RMSNorm outputs and the MLP
+    intermediate SiLU(gate)·up to fp16 (D11). Runs the kernel-numerics reference over
+    ``tokens`` and reports, per layer, the largest |value| of each fp16 buffer. Any value
+    above 65504 becomes inf in the kernel, and then NaN logits. UNTESTED (no torch here)."""
+    ref = TorchReference(model_dir, device=device, numerics="kernel", quant=quant)
+    ref.range_stats = []
+    out = ref.forward(tokens)
+    per_layer: Dict[int, Dict[str, float]] = {}
+    for li, h, n1, n2, x in ref.range_stats:
+        d = per_layer.setdefault(li, {"h_max": 0.0, "norm1_max": 0.0, "norm2_max": 0.0, "resid_max": 0.0})
+        d["h_max"] = max(d["h_max"], h)
+        d["norm1_max"] = max(d["norm1_max"], n1)
+        d["norm2_max"] = max(d["norm2_max"], n2)
+        d["resid_max"] = max(d["resid_max"], x)
+    over = [li for li, d in per_layer.items() if max(d["h_max"], d["norm1_max"], d["norm2_max"]) > FP16_MAX]
+    return {"layers": per_layer, "overflow_layers": over,
+            "worst_h": max((d["h_max"] for d in per_layer.values()), default=0.0),
+            "finite_logits": bool(torch.isfinite(out.logits).all())}
 
 
 def compare_with_transformers(model_dir: str, tokens: Sequence[int], device: str = "cpu") -> Dict[str, float]:

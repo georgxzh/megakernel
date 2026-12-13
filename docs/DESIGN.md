@@ -858,7 +858,8 @@ Everything here is host-side Python (standard library only). The kernel is uncha
 | D18 | Server is batch 1, one request at a time | The kernel decodes one sequence. Concurrent requests queue on a lock; a streaming client that disconnects frees the engine at once. |
 | D14 | Quantized tiles hold 30 / 56 rows | Not a multiple of instruction row counts, so the last row group of an instruction often uses its page only partly (wasted ring slots, not bandwidth). Tuning item: align `*_rows` to these values for quantized models. |
 
-**Top risks, also carried in STATUS.md:**
+**Design-level risks.** STATUS.md ("Top risks") has the final ranked list of what is most
+likely to break on the first GPU run, each with the ladder step that catches it.
 
 - **R1 Residency.** Cooperative launch semantics on consumer RDNA cards driving a display,
   and what `multiProcessorCount` means in CU vs WGP mode. Mitigation: occupancy checks,

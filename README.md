@@ -214,6 +214,8 @@ Shapes are read from `config.json` at load time. The table is for planning only.
 |---|---|
 | [docs/DESIGN.md](docs/DESIGN.md) | full design: ISA, memory layout, sync protocol, hazard analysis, scheduler proof, LDS plan, deviations D1–D18, risks |
 | [docs/PERF_MODEL.md](docs/PERF_MODEL.md), [docs/SIMULATOR.md](docs/SIMULATOR.md) | theoretical estimates and simulated schedules |
+| [docs/SETUP_LATER.md](docs/SETUP_LATER.md), [docs/BENCHMARK.md](docs/BENCHMARK.md) | everything needed to build and run on a GPU, in order; bring-up ladder and benchmark method |
+| [STATUS.md](STATUS.md), [CHANGELOG.md](CHANGELOG.md) | exactly what is tested and untested, top risks, history |
 | [hip/](hip/README.md) | the kernel (`src/megakernel.hip`, `include/mk_*.h`), C host API, CMake/Makefile |
 | `megakernel/isa.py`, `megakernel/sched/` | instruction format; token DAG, cost model, list schedulers, static validator |
 | `megakernel/sim/` | interleaving explorer + timed discrete-event simulator, race/coverage checkers |
@@ -262,8 +264,25 @@ python tools/bench.py MODEL.gguf --llama-bench /path/to/llama-bench --estimate-g
 Method and caveats are in [docs/BENCHMARK.md](docs/BENCHMARK.md). No benchmark has been
 run, and no number in this repository is a measurement.
 
-Building and running the kernel later is described in [hip/README.md](hip/README.md) and
-[docs/SETUP_LATER.md](docs/SETUP_LATER.md).
+## Running on a GPU (not done yet)
+
+[docs/SETUP_LATER.md](docs/SETUP_LATER.md) is the complete, ordered guide:
+
+1. Choose a platform: Linux + ROCm (recommended) or the Windows HIP SDK.
+2. Set up the optional Python packages.
+3. Build `hip/`, then work through the ISA checklist in [hip/README.md](hip/README.md).
+4. Run the nine-step bring-up ladder.
+5. Fetch the models and make GGUF files.
+6. Run the checks against Hugging Face.
+7. Benchmark against llama.cpp.
+
+The ranked list of what is most likely to break on the first run is in
+[STATUS.md](STATUS.md#top-risks-most-likely-to-break-on-the-first-real-gpu-run). In short:
+
+- compile errors (certain);
+- library loading and residency;
+- memory ordering of data produced inside the kernel;
+- fp16 range on real models.
 
 ## Credits
 
@@ -275,4 +294,6 @@ instruction boundaries. Their code targets CUDA on NVIDIA GPUs. This repository 
 independent from-scratch implementation of those ideas in HIP for AMD RDNA, including the
 scheduler, simulator, sampling and runtime.
 
-License: MIT (to be added in Phase 9).
+## License
+
+MIT, see [LICENSE](LICENSE).
